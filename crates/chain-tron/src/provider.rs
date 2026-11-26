@@ -90,6 +90,10 @@ impl TronProvider {
         }
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
+            // Public nodes behind a load balancer drop an idle connection after about 60 s, while the default pool keeps
+            // it for 90 s: the first request in between failed ("error sending request"), e.g. right after a person had
+            // read a review. A pooled connection is discarded well before the server does it. No request is retried.
+            .pool_idle_timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(rpc_err)?;
