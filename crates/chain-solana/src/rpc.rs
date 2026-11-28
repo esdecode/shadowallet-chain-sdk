@@ -21,6 +21,9 @@ use crate::pubkey::{Pubkey, TOKEN_2022_PROGRAM, TOKEN_PROGRAM};
 
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RETRIES: u32 = 2;
+const BACKOFF_BASE: Duration = Duration::from_millis(300);
+/// Longest delay a single call sleeps through by itself.
+const MAX_INLINE_WAIT: Duration = Duration::from_secs(3);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Defensive cap on token accounts accepted from a single response.
 const MAX_TOKEN_ACCOUNTS: usize = 512;
@@ -67,7 +70,17 @@ impl Transport for HttpTransport {
                 .await
                 .map_err(|e| SolanaError::Transport(e.without_url().to_string()))?;
             let status = response.status();
-            if status.as_u16() == 429 || status.is_server_error() {
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_retry_after);
+            if status.as_u16() == 429 || (status.as_u16() == 503 && retry_after.is_some()) {
+                return Err(SolanaError::RateLimited {
+                    retry_after_secs: retry_after,
+                });
+            }
+            if status.is_server_error() {
                 return Err(SolanaError::Transport(format!("retryable http {status}")));
             }
             let bytes = response
@@ -83,6 +96,35 @@ impl Transport for HttpTransport {
             Ok(bytes.to_vec())
         })
     }
+}
+
+/// `Retry-After` in delta-seconds. The HTTP-date form is not interpreted (the backoff applies instead).
+fn parse_retry_after(value: &str) -> Option<u64> {
+    value.trim().parse::<u64>().ok()
+}
+
+/// How long to wait before retry number `attempt` (1-based), or `None` when the call must not wait inline: the node
+/// asked for longer than [`MAX_INLINE_WAIT`], so the caller gets the error (with the node's delay) and decides.
+/// `jitter` is any value; it spreads retries over up to half of the base delay and never shortens a `Retry-After`.
+fn retry_delay(attempt: u32, retry_after_secs: Option<u64>, jitter: u64) -> Option<Duration> {
+    let base = match retry_after_secs {
+        Some(seconds) => {
+            let asked = Duration::from_secs(seconds);
+            if asked > MAX_INLINE_WAIT {
+                return None;
+            }
+            asked.max(BACKOFF_BASE)
+        }
+        None => BACKOFF_BASE * (1 << attempt.saturating_sub(1).min(4)),
+    };
+    let spread = u64::try_from(base.as_millis() / 2).unwrap_or(0);
+    Some(base + Duration::from_millis(jitter % (spread + 1)))
+}
+
+fn jitter_seed() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::from(d.subsec_nanos()) / 1_000)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,14 +302,26 @@ impl SolanaRpc {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let body =
                 json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
-            match self.transport.post(body).await {
-                Ok(bytes) => return Self::parse_response(&bytes, id),
-                Err(SolanaError::Transport(message)) if idempotent && attempt < MAX_RETRIES => {
-                    let _ = message;
-                    attempt += 1;
-                    tokio::time::sleep(Duration::from_millis(150 * (1 << attempt))).await;
-                }
-                Err(error) => return Err(error),
+            let outcome = match self.transport.post(body).await {
+                Ok(bytes) => Self::parse_response(&bytes, id),
+                Err(error) => Err(error),
+            };
+            let error = match outcome {
+                Ok(value) => return Ok(value),
+                Err(error) => error,
+            };
+            let retry_after = match &error {
+                SolanaError::Transport(_) => None,
+                SolanaError::RateLimited { retry_after_secs } => *retry_after_secs,
+                _ => return Err(error),
+            };
+            if !idempotent || attempt >= MAX_RETRIES {
+                return Err(error);
+            }
+            attempt += 1;
+            match retry_delay(attempt, retry_after, jitter_seed()) {
+                Some(delay) => tokio::time::sleep(delay).await,
+                None => return Err(error),
             }
         }
     }
@@ -286,6 +340,11 @@ impl SolanaRpc {
                 .chars()
                 .take(300)
                 .collect();
+            if code == 429 {
+                return Err(SolanaError::RateLimited {
+                    retry_after_secs: None,
+                });
+            }
             return Err(SolanaError::Rpc { code, message });
         }
         value
@@ -866,6 +925,65 @@ mod tests {
 
     fn ok(result: Value) -> Result<String, SolanaError> {
         Ok(json!({"result": result}).to_string())
+    }
+
+    #[test]
+    fn retry_delay_is_bounded_jittered_and_never_shorter_than_retry_after() {
+        for jitter in [0, 1, 149, 150, 999_999, u64::MAX] {
+            let first = retry_delay(1, None, jitter).unwrap();
+            assert!(first >= BACKOFF_BASE && first <= BACKOFF_BASE * 3 / 2);
+            let second = retry_delay(2, None, jitter).unwrap();
+            assert!(second >= BACKOFF_BASE * 2 && second <= BACKOFF_BASE * 3);
+            let asked = retry_delay(1, Some(2), jitter).unwrap();
+            assert!(asked >= Duration::from_secs(2) && asked <= Duration::from_secs(3));
+        }
+        // far attempts stay bounded
+        assert!(retry_delay(40, None, 0).unwrap() <= BACKOFF_BASE * 16);
+        // a longer wait is the caller's decision, never slept through
+        assert_eq!(retry_delay(1, Some(10), 0), None);
+        assert_eq!(parse_retry_after(" 10 "), Some(10));
+        assert_eq!(parse_retry_after("Wed, 21 Oct 2026 07:28:00 GMT"), None);
+    }
+
+    #[tokio::test]
+    async fn a_long_retry_after_is_returned_at_once_with_its_delay() {
+        let limited = SolanaError::RateLimited {
+            retry_after_secs: Some(10),
+        };
+        let t = Scripted::new(vec![Err(limited.clone())]);
+        assert_eq!(rpc(&t).get_balance(&Pubkey([3; 32])).await, Err(limited));
+        assert_eq!(t.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rate_limits_without_a_delay_are_retried_a_bounded_number_of_times() {
+        let limited = || {
+            Err::<String, _>(SolanaError::RateLimited {
+                retry_after_secs: None,
+            })
+        };
+        let t = Scripted::new(vec![
+            limited(),
+            Ok(json!({"error": {"code": 429, "message": "slow down"}}).to_string()),
+            ok(json!({"context": {"slot": 1}, "value": 7})),
+        ]);
+        assert_eq!(rpc(&t).get_balance(&Pubkey([3; 32])).await, Ok(7));
+        assert_eq!(t.requests.lock().unwrap().len(), 3);
+        let t = Scripted::new(vec![limited(), limited(), limited()]);
+        assert!(matches!(
+            rpc(&t).get_balance(&Pubkey([3; 32])).await,
+            Err(SolanaError::RateLimited { .. })
+        ));
+        assert_eq!(t.requests.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_broadcast_is_never_retried() {
+        let t = Scripted::new(vec![Err(SolanaError::RateLimited {
+            retry_after_secs: Some(1),
+        })]);
+        assert!(rpc(&t).send_transaction(&[1, 2, 3]).await.is_err());
+        assert_eq!(t.requests.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

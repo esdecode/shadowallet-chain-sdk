@@ -10,6 +10,9 @@ pub enum SolanaError {
     WrongNetwork(String),
     #[error("rpc transport failure: {0}")]
     Transport(String),
+    /// The node asked the client to slow down. `retry_after_secs` is its `Retry-After`, when it sent one in seconds.
+    #[error("rpc rate limited{}", retry_after_secs.map_or(String::new(), |s| format!(" (retry after {s} s)")))]
+    RateLimited { retry_after_secs: Option<u64> },
     #[error("rpc error {code}: {message}")]
     Rpc { code: i64, message: String },
     #[error("invalid rpc response: {0}")]
