@@ -27,6 +27,8 @@ fn tx(n: u64, block: u64, outgoing: bool) -> Value {
 struct Chain {
     txs: Vec<Value>,
     tokens: Vec<Value>,
+    /// Answer `tokentx` as a partially indexed range (status "2").
+    tokens_partial: bool,
     /// When set, every request gets this raw HTTP answer.
     broken: Option<(u16, String)>,
     queries: Vec<String>,
@@ -71,6 +73,10 @@ fn answer(chain: &Chain, query: &str) -> (u16, String) {
         .skip((page - 1) * offset)
         .take(offset)
         .collect();
+    if chain.tokens_partial && param("action") == "tokentx" {
+        let body = json!({"status": "2", "message": "Some transfers have not yet been processed", "result": rows});
+        return (200, body.to_string());
+    }
     let (status, message) = if rows.is_empty() {
         ("0", "No transactions found")
     } else {
@@ -251,6 +257,36 @@ async fn errors_and_limits_keep_the_cache_and_never_look_like_an_empty_history()
         }
     );
     assert_eq!(cache.count("e|me").unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_partially_indexed_answer_is_kept_reported_and_read_again() {
+    let chain = Arc::new(Mutex::new(busy_chain()));
+    chain.lock().unwrap().txs.truncate(3);
+    chain.lock().unwrap().tokens_partial = true;
+    let url = serve(chain.clone()).await;
+    let source = EtherscanSource::new(&url, None).unwrap();
+    let mut cache = HistoryCache::open_in_memory().unwrap();
+    let report = source.sync(&mut cache, "e|me", ME, Budget::default()).await;
+    match &report.state {
+        SyncState::Failed { message } => {
+            assert!(message.contains("not finished indexing"), "{message}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        cache.count("e|me").unwrap(),
+        4,
+        "3 transactions and the token entry that was known"
+    );
+    chain.lock().unwrap().tokens_partial = false;
+    let report = source.sync(&mut cache, "e|me", ME, Budget::default()).await;
+    assert_eq!(report.state, SyncState::Complete);
+    assert_eq!(
+        cache.count("e|me").unwrap(),
+        4,
+        "no duplicates after the retry"
+    );
 }
 
 #[tokio::test]

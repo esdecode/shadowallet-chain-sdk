@@ -55,7 +55,7 @@ impl EtherscanSource {
         end: u64,
         page: u32,
         ascending: bool,
-    ) -> Result<Vec<Value>, HistoryError> {
+    ) -> Result<Answer, HistoryError> {
         let join = if self.base.contains('?') { '&' } else { '?' };
         let sort = if ascending { "asc" } else { "desc" };
         let mut url = format!(
@@ -159,7 +159,13 @@ impl EtherscanSource {
             }
             let end = cursor.low.unwrap_or(FAR_BLOCK);
             let page = cursor.page.max(1);
-            let raw = self.page(stream, address, 0, end, page, false).await?;
+            let answer = self.page(stream, address, 0, end, page, false).await?;
+            if answer.partial {
+                return Err(keep_partial(
+                    cache, account, source, stream, kind, address, &answer, added,
+                )?);
+            }
+            let raw = answer.items;
             let records = parse_records(kind, address, &raw)?;
             if cursor.high.is_none() {
                 cursor.high = raw.first().and_then(|v| number(v, "blockNumber"));
@@ -196,9 +202,15 @@ impl EtherscanSource {
                 }
             };
             let page = cursor.page.max(1);
-            let raw = self
+            let answer = self
                 .page(stream, address, start, FAR_BLOCK, page, true)
                 .await?;
+            if answer.partial {
+                return Err(keep_partial(
+                    cache, account, source, stream, kind, address, &answer, added,
+                )?);
+            }
+            let raw = answer.items;
             let records = parse_records(kind, address, &raw)?;
             let last = raw.last().and_then(|v| number(v, "blockNumber"));
             if let Some(last) = last {
@@ -226,8 +238,41 @@ impl EtherscanSource {
     }
 }
 
+/// Entries of one answer. `partial` is Blockscout's status "2": the entries are real, but the service has not
+/// finished indexing the range, so more may exist in it.
+struct Answer {
+    items: Vec<Value>,
+    partial: bool,
+}
+
+/// Keep what a partial answer holds without moving the position, so the range is read again later. Returns the
+/// error that reports the history as incomplete.
+#[allow(clippy::too_many_arguments)]
+fn keep_partial(
+    cache: &mut HistoryCache,
+    account: &str,
+    source: &str,
+    stream: &str,
+    kind: Kind,
+    address: &str,
+    answer: &Answer,
+    added: &mut usize,
+) -> Result<HistoryError, HistoryError> {
+    let records = parse_records(kind, address, &answer.items)?;
+    let unmoved = cache.cursor(account, source, stream)?;
+    *added += cache.commit_page(account, source, stream, &records, &unmoved)?;
+    Ok(HistoryError::Service(format!(
+        "the service has not finished indexing some of this account's {} entries; what it has is listed, try again later",
+        match kind {
+            Kind::Native => "transaction",
+            Kind::Token => "token transfer",
+            Kind::Internal => "internal transfer",
+        }
+    )))
+}
+
 /// `{"status":"1","result":[...]}`. An empty list is only accepted when the service says there is nothing.
-fn parse_envelope(status: u16, body: &[u8], key: Option<&str>) -> Result<Vec<Value>, HistoryError> {
+fn parse_envelope(status: u16, body: &[u8], key: Option<&str>) -> Result<Answer, HistoryError> {
     let value: Value = serde_json::from_slice(body)
         .map_err(|_| HistoryError::Service(format!("HTTP {status}: the answer is not JSON")))?;
     let message = value.get("message").and_then(Value::as_str).unwrap_or("");
@@ -238,8 +283,12 @@ fn parse_envelope(status: u16, body: &[u8], key: Option<&str>) -> Result<Vec<Val
             let m = message.to_ascii_lowercase();
             m.starts_with("no ") && m.contains("found")
         };
-        if (200..300).contains(&status) && (says_ok || (list.is_empty() && says_none)) {
-            return Ok(list.clone());
+        let partial = value.get("status").and_then(Value::as_str) == Some("2");
+        if (200..300).contains(&status) && (says_ok || partial || (list.is_empty() && says_none)) {
+            return Ok(Answer {
+                items: list.clone(),
+                partial,
+            });
         }
     }
     let detail = result.and_then(Value::as_str).unwrap_or("");
