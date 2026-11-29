@@ -3,7 +3,8 @@
 //! Supported (allowlisted) instructions:
 //! * System `Transfer`
 //! * Associated Token Account `CreateIdempotent`
-//! * SPL Token / Token-2022 `TransferChecked` (extension-free mints only)
+//! * SPL Token / Token-2022 `TransferChecked` (extension-free mints; token accounts without extensions, or with
+//!   exactly `ImmutableOwner`, which every Token-2022 associated account carries)
 //!
 //! Anything else is rejected, both when preparing and again immediately
 //! before signing ([`PreparedTransfer::verify`]).
@@ -19,6 +20,30 @@ use crate::rpc::SolanaRpc;
 
 const MINT_LEN: usize = 82;
 const TOKEN_ACCOUNT_LEN: usize = 165;
+/// What a Token-2022 account carries after the base layout when its only extension is `ImmutableOwner`: the account
+/// type byte (2 = token account), then one TLV entry with type 7 and length 0. The extension only forbids changing
+/// the account's owner; it does not affect transfers. The Associated Token Account program adds it to every
+/// Token-2022 account it creates.
+const IMMUTABLE_OWNER_SUFFIX: [u8; 5] = [2, 7, 0, 0, 0];
+const TOKEN_2022_ATA_LEN: usize = TOKEN_ACCOUNT_LEN + IMMUTABLE_OWNER_SUFFIX.len();
+
+/// Size of an associated token account the token program creates, for its rent.
+fn associated_account_len(token_program: &Pubkey) -> usize {
+    if *token_program == *TOKEN_2022_PROGRAM {
+        TOKEN_2022_ATA_LEN
+    } else {
+        TOKEN_ACCOUNT_LEN
+    }
+}
+
+/// True for a plain account, and for a Token-2022 account whose single extension is `ImmutableOwner`. Any other
+/// size, account type or extension (memo or CPI guards, fees, confidential state, anything unknown) is refused.
+fn is_supported_token_account(data: &[u8], token_program: &Pubkey) -> bool {
+    data.len() == TOKEN_ACCOUNT_LEN
+        || (*token_program == *TOKEN_2022_PROGRAM
+            && data.len() == TOKEN_2022_ATA_LEN
+            && data[TOKEN_ACCOUNT_LEN..] == IMMUTABLE_OWNER_SUFFIX)
+}
 const SYSTEM_TRANSFER: u32 = 2;
 const TOKEN_TRANSFER_CHECKED: u8 = 12;
 const ATA_CREATE_IDEMPOTENT: u8 = 1;
@@ -500,7 +525,7 @@ pub async fn prepare_spl_transfer(
     };
     let prepared = finish(rpc, intent, instructions).await?;
     let ata_rent = if create_dest_ata {
-        rpc.get_minimum_balance_for_rent_exemption(TOKEN_ACCOUNT_LEN as u64)
+        rpc.get_minimum_balance_for_rent_exemption(associated_account_len(&token_program) as u64)
             .await?
     } else {
         0
@@ -509,7 +534,7 @@ pub async fn prepare_spl_transfer(
     Ok(prepared)
 }
 
-/// Validate a plain (extension-free) token account and return its amount.
+/// Validate a token account (see [`is_supported_token_account`]) and return its amount.
 fn validate_token_account(
     account: &crate::rpc::AccountInfo,
     token_program: &Pubkey,
@@ -521,9 +546,9 @@ fn validate_token_account(
             "token account has the wrong program".into(),
         ));
     }
-    if account.data.len() != TOKEN_ACCOUNT_LEN {
+    if !is_supported_token_account(&account.data, token_program) {
         return Err(SolanaError::UnsupportedToken(
-            "token account has extensions".into(),
+            "token account has extensions that are not supported".into(),
         ));
     }
     if account.data[..32] != mint.0 {
@@ -708,6 +733,86 @@ mod tests {
             *dest_ata = pk(42);
         }
         assert!(p.verify().is_err());
+    }
+
+    fn token_account(
+        program: Pubkey,
+        mint: &Pubkey,
+        owner: &Pubkey,
+        suffix: &[u8],
+    ) -> crate::rpc::AccountInfo {
+        let mut data = vec![0u8; TOKEN_ACCOUNT_LEN];
+        data[..32].copy_from_slice(&mint.0);
+        data[32..64].copy_from_slice(&owner.0);
+        data[64..72].copy_from_slice(&900u64.to_le_bytes());
+        data[108] = 1;
+        data.extend_from_slice(suffix);
+        crate::rpc::AccountInfo {
+            owner: program,
+            data,
+            lamports: 2_000_000,
+            executable: false,
+        }
+    }
+
+    #[test]
+    fn token_2022_accepts_a_plain_account_and_exactly_immutable_owner() {
+        let (mint, owner) = (pk(3), pk(1));
+        for suffix in [&[][..], &[2, 7, 0, 0, 0]] {
+            let account = token_account(*TOKEN_2022_PROGRAM, &mint, &owner, suffix);
+            assert_eq!(
+                validate_token_account(&account, &TOKEN_2022_PROGRAM, &mint, &owner).unwrap(),
+                900
+            );
+        }
+        assert_eq!(associated_account_len(&TOKEN_2022_PROGRAM), 170);
+        assert_eq!(associated_account_len(&TOKEN_PROGRAM), 165);
+    }
+
+    #[test]
+    fn every_other_extension_layout_is_refused() {
+        let (mint, owner) = (pk(3), pk(1));
+        let refused: [(&str, &[u8]); 9] = [
+            ("required memo (type 8)", &[2, 8, 0, 1, 0, 1]),
+            ("CPI guard (type 11)", &[2, 11, 0, 1, 0, 1]),
+            (
+                "transfer fee amount (type 2)",
+                &[2, 2, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ),
+            ("unknown extension of the same size", &[2, 99, 0, 0, 0]),
+            ("immutable owner with data", &[2, 7, 0, 1, 0, 9]),
+            (
+                "immutable owner plus another",
+                &[2, 7, 0, 0, 0, 8, 0, 1, 0, 1],
+            ),
+            ("account type of a mint", &[1, 7, 0, 0, 0]),
+            ("trailing bytes", &[2, 7, 0, 0, 0, 0]),
+            ("only the account type", &[2]),
+        ];
+        for (name, suffix) in refused {
+            let account = token_account(*TOKEN_2022_PROGRAM, &mint, &owner, suffix);
+            assert!(
+                validate_token_account(&account, &TOKEN_2022_PROGRAM, &mint, &owner).is_err(),
+                "{name}"
+            );
+        }
+        // The legacy program has no extensions at all.
+        let legacy = token_account(*TOKEN_PROGRAM, &mint, &owner, &[2, 7, 0, 0, 0]);
+        assert!(validate_token_account(&legacy, &TOKEN_PROGRAM, &mint, &owner).is_err());
+    }
+
+    #[test]
+    fn ownership_mint_program_and_state_are_still_checked_with_immutable_owner() {
+        let (mint, owner) = (pk(3), pk(1));
+        let good = token_account(*TOKEN_2022_PROGRAM, &mint, &owner, &[2, 7, 0, 0, 0]);
+        assert!(validate_token_account(&good, &TOKEN_2022_PROGRAM, &pk(4), &owner).is_err());
+        assert!(validate_token_account(&good, &TOKEN_2022_PROGRAM, &mint, &pk(2)).is_err());
+        assert!(validate_token_account(&good, &TOKEN_PROGRAM, &mint, &owner).is_err());
+        for state in [0u8, 2] {
+            let mut frozen = good.clone();
+            frozen.data[108] = state;
+            assert!(validate_token_account(&frozen, &TOKEN_2022_PROGRAM, &mint, &owner).is_err());
+        }
     }
 
     #[test]
