@@ -358,7 +358,7 @@ impl MoneroStore {
         let unconfirmed: i64 = self
             .conn
             .query_row(
-                "SELECT count(*) FROM xmr_tx WHERE direction='out' AND status='pending'",
+                "SELECT count(*) FROM xmr_tx WHERE direction IN ('out','self') AND status='pending'",
                 [],
                 |r| r.get(0),
             )
@@ -560,7 +560,10 @@ impl MoneroStore {
         self.conn
             .execute(
                 "INSERT INTO xmr_tx(txid,direction,amount,fee,height,status,counterparty,created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
-                 ON CONFLICT(txid) DO UPDATE SET height=excluded.height, status=excluded.status",
+                 ON CONFLICT(txid) DO UPDATE SET height=excluded.height, status=excluded.status,
+                   -- The scan learns that a payment recorded as outgoing never left the wallet.
+                   direction=CASE WHEN excluded.direction='self' AND xmr_tx.direction='out' THEN 'self' ELSE xmr_tx.direction END,
+                   amount=CASE WHEN excluded.direction='self' AND excluded.amount>0 THEN excluded.amount ELSE xmr_tx.amount END",
                 params![t.txid.as_slice(), t.direction, t.amount as i64, t.fee as i64, t.height.map(|h| h as i64), t.status, t.counterparty, t.created_ms as i64],
             )
             .map_err(db)?;
@@ -618,7 +621,7 @@ impl MoneroStore {
                 [h],
             )
             .map_err(db)?;
-        self.conn.execute("UPDATE xmr_tx SET status='pending', height=NULL WHERE direction='out' AND height > ?1", [h]).map_err(db)?;
+        self.conn.execute("UPDATE xmr_tx SET status='pending', height=NULL WHERE direction IN ('out','self') AND height > ?1", [h]).map_err(db)?;
         self.conn
             .execute(
                 "DELETE FROM xmr_tx WHERE direction='in' AND height > ?1",
@@ -729,6 +732,39 @@ mod tests {
         assert_eq!(reopened.outputs().unwrap().len(), 1);
         assert_eq!(reopened.history(10).unwrap().len(), 1);
         assert_eq!(reopened.scanned_height().unwrap(), 2);
+    }
+
+    #[test]
+    fn the_scan_turns_a_recorded_payment_to_oneself_into_a_self_transfer() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = MoneroStore::open(&dir.path().join("x.db")).unwrap();
+        let row = |direction: &str, amount, status: &str, counterparty: Option<&str>| TxRecord {
+            txid: [4; 32],
+            direction: direction.into(),
+            amount,
+            fee: 1,
+            height: None,
+            status: status.into(),
+            counterparty: counterparty.map(str::to_owned),
+            created_ms: 1,
+        };
+        s.upsert_tx(&row("out", 200, "pending", Some("5me")))
+            .unwrap();
+        s.upsert_tx(&row("self", 200, "confirmed", None)).unwrap();
+        let h = s.history(10).unwrap();
+        assert_eq!(
+            (
+                h[0].direction.as_str(),
+                h[0].amount,
+                h[0].counterparty.as_deref()
+            ),
+            ("self", 200, Some("5me"))
+        );
+        // An unknown amount (0) never erases what was recorded, and a real payment never becomes "self" later.
+        s.upsert_tx(&row("self", 0, "confirmed", None)).unwrap();
+        s.upsert_tx(&row("out", 5, "confirmed", None)).unwrap();
+        let h = s.history(10).unwrap();
+        assert_eq!((h[0].direction.as_str(), h[0].amount), ("self", 200));
     }
 
     #[test]

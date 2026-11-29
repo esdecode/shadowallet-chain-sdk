@@ -1,6 +1,6 @@
 //! Node connection (genesis identity verified), block scanning, spend detection and reorg rollback.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use monero_wallet::transaction::Timelock;
@@ -199,11 +199,11 @@ pub async fn sync_cancellable(
         return Ok(report);
     }
     // unspent key images (updated as outputs are found): one lookup per input instead of a table scan
-    let mut owned: HashMap<[u8; 32], u64> = store
+    let mut owned: HashMap<[u8; 32], (u64, u32)> = store
         .outputs()?
         .into_iter()
         .filter(|o| o.spent_in.is_none())
-        .map(|o| (o.key_image, o.amount))
+        .map(|o| (o.key_image, (o.amount, o.subaddress.map_or(0, |s| s.0))))
         .collect();
     let mut scanner = Scanner::new(account.view_pair().clone());
     // Watch every issued subaddress of every known account plus a recovery lookahead (accounts beyond the known ones,
@@ -272,7 +272,7 @@ pub async fn sync_cancellable(
                 let number = block.block.number() as u64;
                 let hash = block.block.hash();
                 // 1. spends: any input whose key image belongs to one of our outputs
-                let mut spent_value: HashMap<[u8; 32], u64> = HashMap::new();
+                let mut spent_value: HashMap<[u8; 32], (u64, BTreeSet<u32>)> = HashMap::new();
                 let mut fees: HashMap<[u8; 32], u64> = HashMap::new();
                 for (txid, tx) in block
                     .block
@@ -290,10 +290,12 @@ pub async fn sync_cancellable(
                     for input in &tx.prefix().inputs {
                         if let Input::ToKey { key_image, .. } = input {
                             let ki = key_image.to_bytes();
-                            if let Some(amount) = owned.remove(&ki)
+                            if let Some((amount, from_account)) = owned.remove(&ki)
                                 && store.mark_spent(&ki, txid)?
                             {
-                                *spent_value.entry(*txid).or_default() += amount;
+                                let spend = spent_value.entry(*txid).or_default();
+                                spend.0 += amount;
+                                spend.1.insert(from_account);
                                 report.spent_outputs += 1;
                             }
                         }
@@ -304,7 +306,7 @@ pub async fn sync_cancellable(
                     .scan(block)
                     .map_err(|e| MoneroError::Scan(format!("{e:?}")))?
                     .ignore_additional_timelock();
-                let mut received: HashMap<[u8; 32], u64> = HashMap::new();
+                let mut received: HashMap<[u8; 32], Vec<OwnReceipt>> = HashMap::new();
                 for out in found {
                     let key_image = account.key_image(out.key_offset(), out.key());
                     let amount = out.commitment().amount;
@@ -328,25 +330,27 @@ pub async fn sync_cancellable(
                     };
                     if store.add_output(&owned_output)? {
                         report.new_outputs += 1;
-                        owned.insert(owned_output.key_image, amount);
-                        *received.entry(owned_output.txid).or_default() += amount;
+                        let (account, subaddress) = owned_output.subaddress.unwrap_or((0, 0));
+                        owned.insert(owned_output.key_image, (amount, account));
+                        received
+                            .entry(owned_output.txid)
+                            .or_default()
+                            .push(OwnReceipt {
+                                account,
+                                subaddress,
+                                amount,
+                            });
                     }
                 }
-                // On seed-only recovery there is no saved send proposal. Reconstruct
-                // net sent value from owned inputs minus change and the on-chain fee,
-                // instead of displaying the entire selected input value as the payment.
-                for (txid, gross) in spent_value {
-                    let change = received.remove(&txid).unwrap_or(0);
+                // On seed-only recovery there is no saved send proposal. What was paid is reconstructed from the
+                // owned inputs, the outputs that came back to this wallet and the on-chain fee.
+                for (txid, (gross, from_accounts)) in spent_value {
+                    let back = received.remove(&txid).unwrap_or_default();
                     let fee = fees.get(&txid).copied().unwrap_or(0);
-                    let amount = gross
-                        .checked_sub(change)
-                        .and_then(|v| v.checked_sub(fee))
-                        .ok_or_else(|| {
-                            MoneroError::Scan("invalid outgoing value accounting".to_owned())
-                        })?;
+                    let (direction, amount) = classify_spend(gross, fee, &from_accounts, &back)?;
                     store.upsert_tx(&TxRecord {
                         txid,
-                        direction: "out".to_owned(),
+                        direction: direction.to_owned(),
                         amount,
                         fee,
                         height: Some(number),
@@ -356,7 +360,8 @@ pub async fn sync_cancellable(
                     })?;
                     store.set_tx_status(&txid, "confirmed", Some(number))?;
                 }
-                for (txid, amount) in received {
+                for (txid, own) in received {
+                    let amount = own.iter().map(|r| r.amount).sum();
                     store.upsert_tx(&TxRecord {
                         txid,
                         direction: "in".to_owned(),
@@ -381,6 +386,56 @@ pub async fn sync_cancellable(
         next = upper + 1;
     }
     Ok(report)
+}
+
+/// An output of one transaction that this wallet owns.
+#[derive(Debug, Clone, Copy)]
+struct OwnReceipt {
+    account: u32,
+    subaddress: u32,
+    amount: u64,
+}
+
+/// What a transaction that spends this wallet's outputs did: `("out", paid)` when value left the wallet, or
+/// `("self", moved)` when everything except the fee came back to it (a transfer between its own accounts or
+/// addresses). Reporting the latter as a payment of "inputs minus everything received minus fee" showed 0.
+///
+/// `moved` is what landed on addresses that are not change addresses. This wallet sends change to the primary
+/// address (0,0); standard Monero wallets use address 0 of a spending account. When the destination was itself such
+/// an address, what reached accounts that did not pay is reported (for a payment from account 1 to the primary
+/// address that is everything but the fee: account 1 lost it and account 0 gained it). If even that is nothing (a
+/// payment to the spending account's own change address), the chain cannot tell payment from change and 0 means
+/// "unknown".
+fn classify_spend(
+    gross: u64,
+    fee: u64,
+    from_accounts: &BTreeSet<u32>,
+    back: &[OwnReceipt],
+) -> Result<(&'static str, u64), MoneroError> {
+    let returned: u64 = back.iter().map(|r| r.amount).sum();
+    let external = gross
+        .checked_sub(returned)
+        .and_then(|v| v.checked_sub(fee))
+        .ok_or_else(|| MoneroError::Scan("invalid outgoing value accounting".to_owned()))?;
+    if external > 0 {
+        return Ok(("out", external));
+    }
+    let is_change_address = |r: &OwnReceipt| {
+        r.subaddress == 0 && (r.account == 0 || from_accounts.contains(&r.account))
+    };
+    let mut moved: u64 = back
+        .iter()
+        .filter(|r| !is_change_address(r))
+        .map(|r| r.amount)
+        .sum();
+    if moved == 0 {
+        moved = back
+            .iter()
+            .filter(|r| !from_accounts.contains(&r.account))
+            .map(|r| r.amount)
+            .sum();
+    }
+    Ok(("self", moved))
 }
 
 /// Balances as of the stored tip. Outputs reserved by a prepared send are not counted as unlocked.
@@ -433,7 +488,7 @@ pub async fn reconcile_pending(
 ) -> Result<u32, MoneroError> {
     let mut expired = 0u32;
     for row in store.history(200)? {
-        if row.direction != "out"
+        if !matches!(row.direction.as_str(), "out" | "self")
             || row.status != "pending"
             || row.created_ms == 0
             || now_ms.saturating_sub(row.created_ms) < max_age_ms
@@ -518,4 +573,79 @@ async fn key_image_status(node: &Node, key_images: &[[u8; 32]]) -> Option<Vec<u6
         .map(serde_json::Value::as_u64)
         .collect::<Option<_>>()?;
     (statuses.len() == key_images.len()).then_some(statuses)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod classify_tests {
+    use super::*;
+
+    const XMR: u64 = 1_000_000_000_000;
+    const FEE: u64 = 30_000_000;
+
+    fn own(account: u32, subaddress: u32, amount: u64) -> OwnReceipt {
+        OwnReceipt {
+            account,
+            subaddress,
+            amount,
+        }
+    }
+
+    fn from(accounts: &[u32]) -> BTreeSet<u32> {
+        accounts.iter().copied().collect()
+    }
+
+    #[test]
+    fn a_payment_to_someone_else_excludes_change_and_fee() {
+        let back = [own(0, 0, 7 * XMR)];
+        assert_eq!(
+            classify_spend(10 * XMR, FEE, &from(&[0]), &back).unwrap(),
+            ("out", 3 * XMR - FEE)
+        );
+    }
+
+    #[test]
+    fn a_transfer_between_own_accounts_shows_the_amount_moved_not_zero() {
+        // 10 XMR input from account 0: 2 XMR to account 1, change to the primary address.
+        let back = [own(1, 0, 2 * XMR), own(0, 0, 8 * XMR - FEE)];
+        assert_eq!(
+            classify_spend(10 * XMR, FEE, &from(&[0]), &back).unwrap(),
+            ("self", 2 * XMR)
+        );
+        let to_subaddress = [own(1, 3, 2 * XMR), own(0, 0, 8 * XMR - FEE)];
+        assert_eq!(
+            classify_spend(10 * XMR, FEE, &from(&[0]), &to_subaddress).unwrap(),
+            ("self", 2 * XMR)
+        );
+    }
+
+    #[test]
+    fn a_transfer_back_to_the_primary_address_reports_what_left_the_other_account() {
+        // Account 1 pays the primary address; the change also goes there.
+        let back = [own(0, 0, XMR), own(0, 0, XMR - FEE)];
+        assert_eq!(
+            classify_spend(2 * XMR, FEE, &from(&[1]), &back).unwrap(),
+            ("self", 2 * XMR - FEE)
+        );
+    }
+
+    #[test]
+    fn a_payment_to_an_own_subaddress_of_the_same_account() {
+        let back = [own(0, 4, XMR), own(0, 0, 9 * XMR - FEE)];
+        assert_eq!(
+            classify_spend(10 * XMR, FEE, &from(&[0]), &back).unwrap(),
+            ("self", XMR)
+        );
+        // To the primary address itself nothing tells payment and change apart: unknown, never invented.
+        let primary = [own(0, 0, XMR), own(0, 0, 9 * XMR - FEE)];
+        assert_eq!(
+            classify_spend(10 * XMR, FEE, &from(&[0]), &primary).unwrap(),
+            ("self", 0)
+        );
+    }
+
+    #[test]
+    fn inconsistent_amounts_are_refused() {
+        assert!(classify_spend(XMR, FEE, &from(&[0]), &[own(0, 0, XMR)]).is_err());
+    }
 }
