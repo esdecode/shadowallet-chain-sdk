@@ -30,6 +30,32 @@ pub struct Cursor {
     /// no stream can use up each call's budget before the others had their turn.
     #[serde(default)]
     pub caught_up: bool,
+    /// When that happened (Unix seconds).
+    #[serde(default)]
+    pub caught_up_at: u64,
+}
+
+/// How long a finished forward round counts for the cycle in progress. A cycle that never ends (the process was
+/// stopped, a call failed) must not make later syncs skip a stream and call stale history up to date.
+const CYCLE_SECS: u64 = 120;
+
+pub(crate) fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl Cursor {
+    /// True while this stream's forward round of the current cycle is recent enough to be skipped.
+    pub(crate) fn fresh(&self) -> bool {
+        self.caught_up && now_secs().saturating_sub(self.caught_up_at) < CYCLE_SECS
+    }
+
+    pub(crate) fn set_caught_up(&mut self, done: bool) {
+        self.caught_up = done;
+        self.caught_up_at = if done { now_secs() } else { 0 };
+    }
 }
 
 fn db(e: rusqlite::Error) -> HistoryError {
@@ -168,7 +194,7 @@ impl HistoryCache {
         };
         for stream in streams {
             let mut cursor = self.cursor(account, source, &stream)?;
-            cursor.caught_up = false;
+            cursor.set_caught_up(false);
             self.commit_page(account, source, &stream, &[], &cursor)?;
         }
         Ok(())

@@ -290,6 +290,44 @@ async fn a_partially_indexed_answer_is_kept_reported_and_read_again() {
 }
 
 #[tokio::test]
+async fn an_unfinished_cycle_never_hides_new_entries_later() {
+    let chain = Arc::new(Mutex::new(Chain {
+        txs: vec![tx(1, 100, true)],
+        ..Default::default()
+    }));
+    let url = serve(chain.clone()).await;
+    let source = EtherscanSource::new(&url, None).unwrap();
+    let mut cache = HistoryCache::open_in_memory().unwrap();
+    assert_eq!(
+        source
+            .sync(&mut cache, "e|me", ME, Budget::default())
+            .await
+            .state,
+        SyncState::Complete
+    );
+    // The process stops after the first stream's forward round: its "done" mark stays behind.
+    let one = Budget {
+        max_requests: 1,
+        max_time: std::time::Duration::from_secs(30),
+    };
+    assert_eq!(
+        source.sync(&mut cache, "e|me", ME, one).await.state,
+        SyncState::Incomplete
+    );
+    // Much later a new transaction exists.
+    let id = source.id();
+    let mut left = cache.cursor("e|me", &id, "txlist").unwrap();
+    assert!(left.caught_up);
+    left.caught_up_at -= 3600;
+    cache
+        .commit_page("e|me", &id, "txlist", &[], &left)
+        .unwrap();
+    chain.lock().unwrap().txs.push(tx(2, 200, false));
+    let report = source.sync(&mut cache, "e|me", ME, Budget::default()).await;
+    assert_eq!((report.state, report.added), (SyncState::Complete, 1));
+}
+
+#[tokio::test]
 async fn an_unreachable_service_is_a_failure_without_the_url() {
     let source = EtherscanSource::new("http://127.0.0.1:1/api", Some("SECRETKEY123")).unwrap();
     let mut cache = HistoryCache::open_in_memory().unwrap();

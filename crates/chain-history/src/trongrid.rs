@@ -132,7 +132,7 @@ impl TronGridSource {
             }
             *added += cache.commit_page(account, &source, stream, &records, &cursor)?;
         }
-        while !cursor.caught_up {
+        while !cursor.fresh() {
             if !meter.take() {
                 return Ok(false);
             }
@@ -161,7 +161,7 @@ impl TronGridSource {
                     }
                 }
                 None => {
-                    cursor.caught_up = true;
+                    cursor.set_caught_up(true);
                     cursor.forward = None;
                     cursor.token = None;
                 }

@@ -126,14 +126,13 @@ impl EtherscanSource {
                 }
             }
         }
+        // A cycle ends when everything is read, and also when it failed: the next sync reads every stream again.
+        if complete || first_error.is_some() {
+            cache.end_cycle(account, &source)?;
+        }
         match first_error {
             Some(e) => Err(e),
-            None => {
-                if complete {
-                    cache.end_cycle(account, &source)?;
-                }
-                Ok(complete)
-            }
+            None => Ok(complete),
         }
     }
 
@@ -176,7 +175,7 @@ impl EtherscanSource {
                 cursor.page = 0;
                 // The whole history fitted into one request: it is as fresh as a forward round would make it. Public
                 // services allow few requests, so none is spent on reading the same range twice.
-                cursor.caught_up = from_the_start && walked == 1;
+                cursor.set_caught_up(from_the_start && walked == 1);
             } else {
                 match raw.last().and_then(|v| number(v, "blockNumber")) {
                     // The boundary block is read again from its first page, so none of it can be skipped.
@@ -190,7 +189,7 @@ impl EtherscanSource {
             *added += cache.commit_page(account, source, stream, &records, &cursor)?;
         }
         // 2. Forwards: everything since the covered height, including what arrived while walking backwards.
-        while !cursor.caught_up {
+        while !cursor.fresh() {
             if !meter.take() {
                 return Ok(false);
             }
@@ -217,7 +216,7 @@ impl EtherscanSource {
                 cursor.high = Some(cursor.high.unwrap_or(0).max(last));
             }
             if raw.len() < PAGE as usize {
-                cursor.caught_up = true;
+                cursor.set_caught_up(true);
                 cursor.forward = None;
                 cursor.page = 0;
             } else {
