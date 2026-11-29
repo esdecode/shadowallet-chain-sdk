@@ -328,6 +328,27 @@ async fn an_unfinished_cycle_never_hides_new_entries_later() {
 }
 
 #[tokio::test]
+async fn up_to_now_queries_change_with_the_chain_head() {
+    let chain = Arc::new(Mutex::new(Chain {
+        txs: vec![tx(1, 100, true)],
+        ..Default::default()
+    }));
+    let url = serve(chain.clone()).await;
+    let mut cache = HistoryCache::open_in_memory().unwrap();
+    for head in [500u64, 501] {
+        let source = EtherscanSource::new(&url, None)
+            .unwrap()
+            .at_chain_head(head);
+        chain.lock().unwrap().queries.clear();
+        source.sync(&mut cache, "e|me", ME, Budget::default()).await;
+        let queries = chain.lock().unwrap().queries.clone();
+        assert!(!queries.is_empty());
+        let wanted = format!("endblock={}", head + 10_000);
+        assert!(queries.iter().all(|q| q.contains(&wanted)), "{queries:?}");
+    }
+}
+
+#[tokio::test]
 async fn an_unreachable_service_is_a_failure_without_the_url() {
     let source = EtherscanSource::new("http://127.0.0.1:1/api", Some("SECRETKEY123")).unwrap();
     let mut cache = HistoryCache::open_in_memory().unwrap();

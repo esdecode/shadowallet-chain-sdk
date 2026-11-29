@@ -101,10 +101,11 @@ impl TronGridSource {
             if !meter.take() {
                 return Ok(false);
             }
-            let mut url = format!("{path}&order_by=block_timestamp,desc");
-            if let Some(low) = cursor.low {
-                url.push_str(&format!("&max_timestamp={low}"));
-            }
+            // "Up to now" carries the current time (and a day of room), so no cached answer can be served for it.
+            let upper = cursor
+                .low
+                .unwrap_or_else(|| (crate::cache::now_secs() + 86_400) * 1000);
+            let mut url = format!("{path}&order_by=block_timestamp,desc&max_timestamp={upper}");
             if let Some(f) = &cursor.token {
                 url.push_str("&fingerprint=");
                 url.push_str(f);

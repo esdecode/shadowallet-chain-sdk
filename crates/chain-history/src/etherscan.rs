@@ -15,6 +15,8 @@ const PAGE: u32 = 100;
 const MARGIN: u64 = 20;
 const MAX_BODY: usize = 8 * 1024 * 1024;
 const FAR_BLOCK: u64 = 999_999_999;
+/// Distance of the upper bound above the chain head, so an indexer ahead of a lagging node is not cut off.
+const HEAD_ROOM: u64 = 10_000;
 
 const STREAMS: [(&str, Kind); 3] = [
     ("txlist", Kind::Native),
@@ -24,6 +26,8 @@ const STREAMS: [(&str, Kind); 3] = [
 
 pub struct EtherscanSource {
     base: String,
+    /// The upper block bound of "everything up to now".
+    ceiling: u64,
     api_key: Option<String>,
     client: reqwest::Client,
 }
@@ -34,12 +38,21 @@ impl EtherscanSource {
     pub fn new(base: &str, api_key: Option<&str>) -> Result<Self, HistoryError> {
         Ok(Self {
             base: http::check_base_url(base)?,
+            ceiling: FAR_BLOCK,
             api_key: api_key
                 .map(str::trim)
                 .filter(|k| !k.is_empty())
                 .map(str::to_owned),
             client: http::client()?,
         })
+    }
+
+    /// Bound "up to now" queries by the chain head, read from the caller's node. Some services cache an answer per
+    /// exact query (Routescan served an hour-old list for a repeated one, so a restored wallet missed its newest
+    /// payments and called the history complete). With the head in the query it changes with every block.
+    pub fn at_chain_head(mut self, head: u64) -> Self {
+        self.ceiling = head.saturating_add(HEAD_ROOM);
+        self
     }
 
     /// Cursor namespace. Another service has its own positions; the records are shared.
@@ -156,7 +169,7 @@ impl EtherscanSource {
             if !meter.take() {
                 return Ok(false);
             }
-            let end = cursor.low.unwrap_or(FAR_BLOCK);
+            let end = cursor.low.unwrap_or(self.ceiling);
             let page = cursor.page.max(1);
             let answer = self.page(stream, address, 0, end, page, false).await?;
             if answer.partial {
@@ -202,7 +215,7 @@ impl EtherscanSource {
             };
             let page = cursor.page.max(1);
             let answer = self
-                .page(stream, address, start, FAR_BLOCK, page, true)
+                .page(stream, address, start, self.ceiling, page, true)
                 .await?;
             if answer.partial {
                 return Err(keep_partial(
