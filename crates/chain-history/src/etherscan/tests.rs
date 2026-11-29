@@ -269,9 +269,10 @@ async fn a_partially_indexed_answer_is_kept_reported_and_read_again() {
     let mut cache = HistoryCache::open_in_memory().unwrap();
     let report = source.sync(&mut cache, "e|me", ME, Budget::default()).await;
     match &report.state {
-        SyncState::Failed { message } => {
-            assert!(message.contains("not finished indexing"), "{message}")
-        }
+        SyncState::SourceIncomplete { message } => assert!(
+            message.contains("not finished indexing some token transfers"),
+            "{message}"
+        ),
         other => panic!("{other:?}"),
     }
     assert_eq!(

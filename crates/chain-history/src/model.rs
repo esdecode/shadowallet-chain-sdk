@@ -148,6 +148,11 @@ pub enum SyncState {
     Complete,
     /// More remains; call again.
     Incomplete,
+    /// Everything the service returned is cached, but it says it has not finished indexing part of the account's
+    /// history, so entries may be missing. That part is read again by the next sync.
+    SourceIncomplete {
+        message: String,
+    },
     RateLimited {
         retry_after_secs: u64,
     },

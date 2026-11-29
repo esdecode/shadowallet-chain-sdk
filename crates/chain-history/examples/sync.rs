@@ -59,7 +59,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             report.indexed_to_block
         );
         match report.state {
-            SyncState::Complete | SyncState::Failed { .. } => break,
+            SyncState::Complete | SyncState::SourceIncomplete { .. } | SyncState::Failed { .. } => {
+                break;
+            }
             SyncState::RateLimited { retry_after_secs } => {
                 tokio::time::sleep(Duration::from_secs(retry_after_secs.min(30))).await
             }

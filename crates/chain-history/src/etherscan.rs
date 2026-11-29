@@ -24,6 +24,14 @@ const STREAMS: [(&str, Kind); 3] = [
     ("txlistinternal", Kind::Internal),
 ];
 
+/// How far one sync got.
+enum Outcome {
+    Complete,
+    More,
+    /// Read to the end of what the service offers; it says these parts are not fully indexed.
+    Unfinished(String),
+}
+
 pub struct EtherscanSource {
     base: String,
     /// The upper block bound of "everything up to now".
@@ -97,11 +105,15 @@ impl EtherscanSource {
             .sync_inner(cache, account, address, &mut meter, &mut added)
             .await
         {
-            Ok(complete) => SyncReport {
-                state: if complete {
-                    SyncState::Complete
-                } else {
-                    SyncState::Incomplete
+            Ok(outcome) => SyncReport {
+                state: match outcome {
+                    Outcome::Complete => SyncState::Complete,
+                    Outcome::More => SyncState::Incomplete,
+                    Outcome::Unfinished(what) => SyncState::SourceIncomplete {
+                        message: format!(
+                            "the history service has not finished indexing some {what} of this account; entries may be missing"
+                        ),
+                    },
                 },
                 added,
                 progress_percent: None,
@@ -118,18 +130,40 @@ impl EtherscanSource {
         address: &str,
         meter: &mut Meter,
         added: &mut usize,
-    ) -> Result<bool, HistoryError> {
+    ) -> Result<Outcome, HistoryError> {
         let address = address.to_ascii_lowercase();
         let source = self.id();
         let mut complete = true;
         let mut first_error = None;
+        let mut unfinished: Vec<&str> = Vec::new();
         for (stream, kind) in STREAMS {
-            match self
+            let mut partial = false;
+            let outcome = self
                 .sync_stream(
-                    cache, account, &source, &address, stream, kind, meter, added,
+                    cache,
+                    account,
+                    &source,
+                    &address,
+                    stream,
+                    kind,
+                    meter,
+                    added,
+                    &mut partial,
                 )
-                .await
-            {
+                .await;
+            if partial {
+                // Once everything the service offers is read, the stream starts over next time, so that what it
+                // had not indexed yet is picked up later.
+                if matches!(outcome, Ok(true)) {
+                    cache.commit_page(account, &source, stream, &[], &crate::Cursor::default())?;
+                }
+                unfinished.push(match kind {
+                    Kind::Native => "transactions",
+                    Kind::Token => "token transfers",
+                    Kind::Internal => "internal transfers",
+                });
+            }
+            match outcome {
                 Ok(done) => complete &= done,
                 // A limit applies to the whole service: stop. Another failure (an endpoint one service lacks)
                 // must not keep the other streams from loading.
@@ -145,7 +179,11 @@ impl EtherscanSource {
         }
         match first_error {
             Some(e) => Err(e),
-            None => Ok(complete),
+            None if complete && !unfinished.is_empty() => {
+                Ok(Outcome::Unfinished(unfinished.join(" and ")))
+            }
+            None if complete => Ok(Outcome::Complete),
+            None => Ok(Outcome::More),
         }
     }
 
@@ -160,6 +198,7 @@ impl EtherscanSource {
         kind: Kind,
         meter: &mut Meter,
         added: &mut usize,
+        partial: &mut bool,
     ) -> Result<bool, HistoryError> {
         let mut cursor = cache.cursor(account, source, stream)?;
         // 1. Backwards from the newest, until the beginning.
@@ -172,11 +211,7 @@ impl EtherscanSource {
             let end = cursor.low.unwrap_or(self.ceiling);
             let page = cursor.page.max(1);
             let answer = self.page(stream, address, 0, end, page, false).await?;
-            if answer.partial {
-                return Err(keep_partial(
-                    cache, account, source, stream, kind, address, &answer, added,
-                )?);
-            }
+            *partial |= answer.partial;
             let raw = answer.items;
             let records = parse_records(kind, address, &raw)?;
             if cursor.high.is_none() {
@@ -217,11 +252,7 @@ impl EtherscanSource {
             let answer = self
                 .page(stream, address, start, self.ceiling, page, true)
                 .await?;
-            if answer.partial {
-                return Err(keep_partial(
-                    cache, account, source, stream, kind, address, &answer, added,
-                )?);
-            }
+            *partial |= answer.partial;
             let raw = answer.items;
             let records = parse_records(kind, address, &raw)?;
             let last = raw.last().and_then(|v| number(v, "blockNumber"));
@@ -255,32 +286,6 @@ impl EtherscanSource {
 struct Answer {
     items: Vec<Value>,
     partial: bool,
-}
-
-/// Keep what a partial answer holds without moving the position, so the range is read again later. Returns the
-/// error that reports the history as incomplete.
-#[allow(clippy::too_many_arguments)]
-fn keep_partial(
-    cache: &mut HistoryCache,
-    account: &str,
-    source: &str,
-    stream: &str,
-    kind: Kind,
-    address: &str,
-    answer: &Answer,
-    added: &mut usize,
-) -> Result<HistoryError, HistoryError> {
-    let records = parse_records(kind, address, &answer.items)?;
-    let unmoved = cache.cursor(account, source, stream)?;
-    *added += cache.commit_page(account, source, stream, &records, &unmoved)?;
-    Ok(HistoryError::Service(format!(
-        "the service has not finished indexing some of this account's {} entries; what it has is listed, try again later",
-        match kind {
-            Kind::Native => "transaction",
-            Kind::Token => "token transfer",
-            Kind::Internal => "internal transfer",
-        }
-    )))
 }
 
 /// `{"status":"1","result":[...]}`. An empty list is only accepted when the service says there is nothing.
