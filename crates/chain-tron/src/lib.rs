@@ -183,7 +183,10 @@ pub async fn prepare_trc20_transfer(
     // Tokens that return `false` instead of reverting: a 32-byte zero answer is a refusal.
     if sim.result.len() == 32 && sim.result.iter().all(|b| *b == 0) {
         return Err(TronError::Transaction(
-            "the token contract refuses this transfer (returned false)".to_owned(),
+            "nothing was signed: the token contract answered \"false\" to the simulated transfer. A transfer is \
+             only signed when the contract confirms it. Some tokens (Nile test USDT is one) also answer false for \
+             transfers that work, and this cannot be told apart from a refusal"
+                .to_owned(),
         ));
     }
     let energy_estimate = sim.energy_used;
