@@ -1,0 +1,29 @@
+[package]
+name = "shadowallet-chain-history"
+version = "0.1.0-alpha.1"
+edition.workspace = true
+rust-version = "1.89"
+license.workspace = true
+description = "Account history from public indexers (Etherscan-compatible, SQD Portal, TronGrid) with a durable, deduplicated cache."
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+keywords = ["wallet", "history", "indexer"]
+categories = ["cryptography", "finance"]
+
+[dependencies]
+shadowallet-chain-securedb = { path = "../chain-securedb", version = "0.1.0-alpha.1" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+rusqlite.workspace = true
+
+[dev-dependencies]
+shadowallet-chain-tron = { path = "../chain-tron" }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }
+
+[lints]
+workspace = true

@@ -73,6 +73,41 @@ pub struct IncomingTransfer {
     pub time_ms: u64,
 }
 
+/// keccak256("Transfer(address,address,uint256)").
+const TRANSFER_TOPIC: &str = "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TransferLog {
+    pub contract: TronAddress,
+    pub from: TronAddress,
+    pub to: TronAddress,
+    pub amount: [u8; 32],
+}
+
+/// Receipt logs carry 20-byte addresses without the TRON `0x41` prefix.
+fn parse_transfer_logs(info: &Value) -> Vec<TransferLog> {
+    let address = |hex_body: &str| TronAddress::parse(&format!("41{hex_body}")).ok();
+    info.get("log")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|log| {
+            let topics = log.get("topics")?.as_array()?;
+            if topics.len() != 3 || !topics[0].as_str()?.eq_ignore_ascii_case(TRANSFER_TOPIC) {
+                return None;
+            }
+            let party = |i: usize| address(topics[i].as_str()?.get(24..)?);
+            let data = hex::decode(log.get("data")?.as_str()?).ok()?;
+            Some(TransferLog {
+                contract: address(log.get("address")?.as_str()?)?,
+                from: party(1)?,
+                to: party(2)?,
+                amount: <[u8; 32]>::try_from(data.as_slice()).ok()?,
+            })
+        })
+        .collect()
+}
+
 fn rpc_err(e: impl std::fmt::Display) -> TronError {
     TronError::Rpc(e.to_string())
 }
@@ -455,6 +490,46 @@ impl TronProvider {
             .post("/wallet/gettransactionbyid", json!({"value": txid}))
             .await?;
         Ok(v.as_object().is_some_and(|o| !o.is_empty()))
+    }
+
+    /// The `TransferContract` of a transaction as the node knows it: (from, to, sun). `None` when the node does
+    /// not know the id or it is another kind of transaction. Used to check history entries from an index.
+    pub async fn trx_transfer(
+        &self,
+        txid: &str,
+    ) -> Result<Option<(TronAddress, TronAddress, u64)>, TronError> {
+        let v = self
+            .post("/wallet/gettransactionbyid", json!({"value": txid}))
+            .await?;
+        let Some(c) = v.pointer("/raw_data/contract/0") else {
+            return Ok(None);
+        };
+        if c.get("type").and_then(Value::as_str) != Some("TransferContract") {
+            return Ok(None);
+        }
+        let value = &c["parameter"]["value"];
+        let address = |key: &str| {
+            value
+                .get(key)
+                .and_then(Value::as_str)
+                .and_then(|s| TronAddress::parse(s).ok())
+        };
+        Ok(address("owner_address")
+            .zip(address("to_address"))
+            .zip(value.get("amount").and_then(u64_of))
+            .map(|((from, to), amount)| (from, to, amount)))
+    }
+
+    /// TRC-20 `Transfer` events in the receipt of an included transaction: (contract, from, to, amount as a
+    /// 32-byte word). `None` when the node has no receipt for the id.
+    pub async fn transfer_logs(&self, txid: &str) -> Result<Option<Vec<TransferLog>>, TronError> {
+        let v = self
+            .post("/wallet/gettransactioninfobyid", json!({"value": txid}))
+            .await?;
+        if v.get("blockNumber").and_then(u64_of).is_none() {
+            return Ok(None);
+        }
+        Ok(Some(parse_transfer_logs(&v)))
     }
 
     /// Incoming transfers from the TronGrid index (TRX and TRC-20). Provider-reported and not

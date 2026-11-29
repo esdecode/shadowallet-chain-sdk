@@ -20,7 +20,8 @@ pub use account::{TronAccount, recover_signer};
 pub use address::{ADDRESS_PREFIX, TronAddress};
 pub use network::{MAINNET, NETWORKS, NILE, SHASTA, TronNetwork};
 pub use provider::{
-    ChainParams, ConstantCall, IncomingTransfer, NowBlock, Resources, TronProvider, TxInfo,
+    ChainParams, ConstantCall, IncomingTransfer, NowBlock, Resources, TransferLog, TronProvider,
+    TxInfo,
 };
 pub use store::{NewRecord, TronRecord, TronStore};
 pub use tokens::{REGISTRY, TokenMeta, TokenTrust, VerifiedToken, format_units, parse_units};

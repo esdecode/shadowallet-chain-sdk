@@ -3879,6 +3879,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "shadowallet-chain-history"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "reqwest",
+ "rusqlite 0.41.1",
+ "serde",
+ "serde_json",
+ "shadowallet-chain-securedb",
+ "shadowallet-chain-tron",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "shadowallet-chain-lightning"
 version = "0.1.0-alpha.1"
 dependencies = [

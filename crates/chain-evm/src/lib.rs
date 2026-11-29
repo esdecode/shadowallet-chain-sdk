@@ -383,6 +383,15 @@ pub struct RpcLog {
     pub log_index: Option<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeTransaction {
+    pub from: Address,
+    /// `None` for a contract creation.
+    pub to: Option<Address>,
+    pub value: U256,
+    pub block_number: Option<u64>,
+}
+
 /// Read-only EVM provider over JSON-RPC.
 ///
 /// The provider is intentionally independent of Alloy's signer/network stack so
@@ -651,6 +660,27 @@ impl EvmProvider {
         });
         let values: Vec<Value> = self.rpc("eth_getLogs", json!([filter])).await?;
         values.iter().map(parse_log).collect()
+    }
+
+    /// The public fields of a transaction as the node knows them, `None` when it does not know the hash. Used to
+    /// check history entries that came from an indexer.
+    pub async fn transaction(&self, hash: B256) -> Result<Option<NodeTransaction>, EvmError> {
+        let value: Value = self
+            .rpc("eth_getTransactionByHash", json!([hash_hex(hash)]))
+            .await?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(NodeTransaction {
+            from: parse_address(value.get("from").unwrap_or(&Value::Null))?,
+            to: value
+                .get("to")
+                .filter(|v| !v.is_null())
+                .map(parse_address)
+                .transpose()?,
+            value: parse_hex_u256(value.get("value").unwrap_or(&Value::Null))?,
+            block_number: value.get("blockNumber").and_then(|v| parse_hex_u64(v).ok()),
+        }))
     }
 
     pub async fn receipt(&self, hash: B256) -> Result<Option<TransactionReceipt>, EvmError> {
