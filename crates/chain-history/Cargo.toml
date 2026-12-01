@@ -21,7 +21,7 @@ tokio.workspace = true
 rusqlite.workspace = true
 
 [dev-dependencies]
-shadowallet-chain-tron = { path = "../chain-tron" }
+shadowallet-chain-tron = { path = "../chain-tron", version = "0.1.0-alpha.1" }
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }
 
