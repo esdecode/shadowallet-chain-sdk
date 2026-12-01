@@ -32,6 +32,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo install cargo-audit cargo-deny --locked
+      - name: Conditions of the temporary advisory exception
+        run: pwsh -NoProfile -File scripts/check-security-exception.ps1
       - run: cargo audit
       - run: cargo deny check licenses advisories bans sources
 

@@ -1,0 +1,4 @@
+# One temporary, owner-approved exception. NOT a fix. Conditions (version, stable compiler, no AVX-512 setting, expiry
+# 2027-01-01) are enforced by scripts/check-security-exception.ps1; see the wallet's docs/security/RUSTSEC-2026-0620.md.
+[advisories]
+ignore = ["RUSTSEC-2026-0620"]

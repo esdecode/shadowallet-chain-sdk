@@ -1,4 +1,7 @@
 [advisories]
+# One temporary, owner-approved exception. NOT a fix. Conditions (version, stable compiler, no AVX-512 setting, expiry
+# 2027-01-01) are enforced by scripts/check-security-exception.ps1; see the wallet's docs/security/RUSTSEC-2026-0620.md.
+ignore = [{ id = "RUSTSEC-2026-0620", reason = "AVX-512 backend of curve25519-dalek 4.1.3: nightly only, not compiled by our stable builds. Not fixed. Owner exception, review by 2027-01-01; docs/security/RUSTSEC-2026-0620.md" }]
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/RustSec/advisory-db"]
 yanked = "warn"
