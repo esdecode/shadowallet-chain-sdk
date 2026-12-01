@@ -21,7 +21,9 @@ use std::time::Duration;
 
 use shadowallet_chain_monero::*;
 
-const NODES: [&str; 2] = [
+const NODES: [&str; 4] = [
+    "http://node2.monerodevs.org:38089",
+    "http://node3.monerodevs.org:38089",
     "http://node.sethforprivacy.com:38089",
     "http://stagenet.xmr-tw.org:38081",
 ];
@@ -53,18 +55,26 @@ fn account() -> MoneroAccount {
     MoneroAccount::from_seed(Network::Stagenet, &m.to_seed(""), 0).unwrap()
 }
 
+/// A public node refuses new connections now and then (seen right after a long scan from the same address), so
+/// connecting is retried with a growing pause. Bounded: about five minutes, then the test fails.
 async fn node() -> Node {
-    if let Ok(url) = std::env::var("XMR_NODE") {
-        return connect(STAGENET, &net_guard::endpoint(url), None)
-            .await
-            .unwrap();
-    }
-    for url in NODES {
-        if let Ok(n) = connect(STAGENET, url, None).await {
-            return n;
+    let chosen = std::env::var("XMR_NODE").ok();
+    let urls: Vec<&str> = match &chosen {
+        Some(url) => vec![url.as_str()],
+        None => NODES.to_vec(),
+    };
+    let mut last = String::new();
+    for attempt in 1..=15u64 {
+        for url in &urls {
+            match connect(STAGENET, &net_guard::endpoint(url), None).await {
+                Ok(node) => return node,
+                Err(error) => last = format!("{error}"),
+            }
         }
+        eprintln!("connect attempt {attempt} failed: {last}");
+        tokio::time::sleep(Duration::from_secs((attempt * 3).min(30))).await;
     }
-    panic!("no stagenet node reachable");
+    panic!("no stagenet node reachable: {last}");
 }
 
 fn open_store(path: &Path, acct: &MoneroAccount) -> MoneroStore {
@@ -173,6 +183,9 @@ async fn scan_to(
     }
 }
 
+/// How many times the cooperative test cancels before it lets the scan finish.
+const INTERRUPTIONS: u64 = 7;
+
 #[tokio::test]
 #[ignore = "network, needs XMR_TEST_PHRASE"]
 async fn cancel_and_resume_cycles_match_an_uninterrupted_scan() {
@@ -186,34 +199,61 @@ async fn cancel_and_resume_cycles_match_an_uninterrupted_scan() {
     let want = snapshot(&reference);
     println!("reference ready, scanned to {target}");
 
-    let cycled = open_store(&dir.path().join("cycled.db"), &acct);
-    let mut cancels = 0;
+    let cycled_path = dir.path().join("cycled.db");
+    let cycled = open_store(&cycled_path, &acct);
+    // Interruptions are driven by what the scan has COMMITTED, not by the clock, so they land inside the scan on a
+    // fast and on a slow node alike. The first two come before any block is committed: one before the call starts and
+    // one while the first blocks are being fetched.
+    let mut stopped_mid_scan = 0;
     let mut checkpoints: Vec<i64> = Vec::new();
-    for round in 0u64.. {
-        if cycled.scanned_height().unwrap() >= target as i64 {
+    for round in 0..INTERRUPTIONS {
+        let before = cycled.scanned_height().unwrap();
+        if before >= target as i64 {
             break;
         }
-        let cancel = Arc::new(AtomicBool::new(false));
-        let stopper = cancel.clone();
-        let delay = 400 + (round % 3) * 700; // 0.4 s, 1.1 s, 1.8 s
-        let handle = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(delay)).await;
-            stopper.store(true, Ordering::Relaxed);
-        });
+        let cancel = Arc::new(AtomicBool::new(round == 0));
+        let finished = Arc::new(AtomicBool::new(false));
+        let stopper = {
+            let (cancel, finished, path) = (cancel.clone(), finished.clone(), cycled_path.clone());
+            // a second connection, opened before this round's scan starts
+            let watcher = MoneroStore::open(&path).unwrap();
+            // a thread, because applying fetched blocks never yields to the async runtime
+            std::thread::spawn(move || {
+                if round == 1 {
+                    std::thread::sleep(Duration::from_millis(50));
+                } else if round >= 2 {
+                    while !finished.load(Ordering::Relaxed)
+                        && watcher.scanned_height().is_ok_and(|h| h <= before)
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    // vary where in the following blocks the cancel lands
+                    std::thread::sleep(Duration::from_millis((round % 3) * 20));
+                }
+                cancel.store(true, Ordering::Relaxed);
+            })
+        };
         let r = scan_to(&cycled, &acct, &node, target, &cancel).await;
-        handle.abort();
+        finished.store(true, Ordering::Relaxed);
+        stopper.join().unwrap();
         let now = cycled.scanned_height().unwrap();
-        if let Some(prev) = checkpoints.last() {
-            assert!(now >= *prev, "the checkpoint never moves backwards");
+        assert!(now >= before, "the checkpoint never moves backwards");
+        if round == 0 {
+            assert!(r.cancelled, "a cancel set before the call is honoured");
+            assert_eq!(now, before, "nothing is scanned after such a cancel");
         }
+        if r.cancelled && now > before && now < target as i64 {
+            stopped_mid_scan += 1;
+        }
+        assert!(cycled.integrity_ok().unwrap());
         checkpoints.push(now);
-        if r.cancelled {
-            cancels += 1;
-        }
-        assert!(round < 400, "scan did not progress");
     }
-    println!("cancelled {cancels} times, checkpoints {checkpoints:?}");
-    assert!(cancels >= 2, "the test must actually interrupt the scan");
+    scan_to(&cycled, &acct, &node, target, &AtomicBool::new(false)).await;
+    println!("stopped mid-scan {stopped_mid_scan} times, checkpoints {checkpoints:?}");
+    assert!(
+        stopped_mid_scan >= 3,
+        "the test must actually interrupt a progressing scan"
+    );
     assert!(cycled.integrity_ok().unwrap());
     assert_eq!(
         snapshot(&cycled),
@@ -239,6 +279,7 @@ async fn scan_child() {
     let node = node().await;
     let store = open_store(&PathBuf::from(path), &acct);
     let never = AtomicBool::new(false);
+    let mut failures = 0;
     loop {
         let done = store.scanned_height().unwrap();
         let target = std::env::var("XMR_TARGET").unwrap().parse::<i64>().unwrap();
@@ -247,9 +288,14 @@ async fn scan_child() {
         }
         // never past the target, so the victim and the reference stop at the same block
         let step = (target - done).min(50) as usize;
-        sync_cancellable(&store, &acct, &node, step, &never)
-            .await
-            .unwrap();
+        // as in `scan_to`: a node error leaves the checkpoint intact and the scan is retried (bounded)
+        if let Err(error) = sync_cancellable(&store, &acct, &node, step, &never).await {
+            failures += 1;
+            eprintln!("child node error #{failures}: {error}");
+            assert!(failures <= 20, "the node stays unreachable");
+            assert!(store.integrity_ok().unwrap());
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
     }
 }
 
@@ -266,53 +312,104 @@ async fn killed_process_resumes_without_loss() {
     let want = snapshot(&reference);
 
     let victim = dir.path().join("victim.db");
+    drop(open_store(&victim, &acct));
     let exe = std::env::current_exe().unwrap();
-    let mut last_checkpoint = i64::MIN;
-    // A slow public node needs proportionally longer between kills (`XMR_KILL_SCALE`) for the child to commit anything.
-    let scale = std::env::var("XMR_KILL_SCALE")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(1);
-    for (i, wait_ms) in [2500u64, 4000, 1500, 6000]
+    let mut last_checkpoint = restore() as i64 - 1;
+    let mut killed_mid_scan = 0;
+    // `None`: killed after a fixed short time, usually before anything is committed. `Some(extra)`: killed `extra`
+    // milliseconds after the child has committed new blocks, so the kill lands inside the scan on any node.
+    for (i, after_progress_ms) in [None, Some(0u64), Some(30), Some(150), Some(60)]
         .into_iter()
-        .map(|w| w * scale)
         .enumerate()
     {
-        let mut child = Command::new(&exe)
-            .args([
-                "--ignored",
-                "--exact",
-                "scan_child",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env("XMR_CHILD_DB", &victim)
-            .env("XMR_TARGET", target.to_string())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-        // Hard kill: TerminateProcess on Windows, SIGKILL on Android/Linux. No cleanup code can run in the child.
-        child.kill().unwrap();
-        child.wait().unwrap();
-        let store = open_store(&victim, &acct);
-        assert!(
-            store.integrity_ok().unwrap(),
-            "database intact after kill #{i}"
-        );
-        let checkpoint = store.scanned_height().unwrap();
-        assert!(
-            checkpoint >= last_checkpoint,
-            "checkpoint never moves backwards (kill #{i})"
-        );
-        println!("kill #{i} after {wait_ms} ms: checkpoint {checkpoint}");
-        last_checkpoint = checkpoint;
-        snapshot(&store); // asserts no duplicate history so far
+        let mut attempts = 0;
+        loop {
+            let before = last_checkpoint;
+            let watcher = MoneroStore::open(&victim).unwrap();
+            let mut child = Command::new(&exe)
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "scan_child",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("XMR_CHILD_DB", &victim)
+                .env("XMR_TARGET", target.to_string())
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(dir.path().join("child.err")).unwrap())
+                .spawn()
+                .unwrap();
+            let mut child_failed = false;
+            match after_progress_ms {
+                None => tokio::time::sleep(Duration::from_millis(300)).await,
+                Some(extra) => {
+                    let started = std::time::Instant::now();
+                    while watcher.scanned_height().map_or(true, |h| h <= before)
+                        && before < target as i64
+                    {
+                        // a child that exits without progress met a node error: start another one (bounded)
+                        if let Some(status) = child.try_wait().unwrap() {
+                            child_failed = !status.success();
+                            break;
+                        }
+                        assert!(
+                            started.elapsed() < Duration::from_secs(600),
+                            "the child made no progress for ten minutes (kill #{i}): {}",
+                            std::fs::read_to_string(dir.path().join("child.err"))
+                                .unwrap_or_default()
+                        );
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(extra)).await;
+                }
+            }
+            drop(watcher);
+            // Hard kill: TerminateProcess on Windows, SIGKILL on Android/Linux. No cleanup code can run in the child.
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let store = open_store(&victim, &acct);
+            assert!(
+                store.integrity_ok().unwrap(),
+                "database intact after kill #{i}"
+            );
+            let checkpoint = store.scanned_height().unwrap();
+            assert!(
+                checkpoint >= last_checkpoint,
+                "checkpoint never moves backwards (kill #{i})"
+            );
+            snapshot(&store); // asserts no duplicate history so far
+            last_checkpoint = last_checkpoint.max(checkpoint);
+            if child_failed && checkpoint <= before {
+                attempts += 1;
+                let error =
+                    std::fs::read_to_string(dir.path().join("child.err")).unwrap_or_default();
+                println!("kill #{i}: the child failed without progress (attempt {attempts})");
+                println!(
+                    "kill #{i} child error: {}",
+                    error.split_whitespace().collect::<Vec<_>>().join(" ")
+                );
+                assert!(attempts <= 4, "the node stays unreachable");
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                continue;
+            }
+            let retried = std::fs::read_to_string(dir.path().join("child.err"))
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| l.contains("failed") || l.contains("node error"))
+                .count();
+            println!(
+                "kill #{i} ({after_progress_ms:?}): checkpoint {before} -> {checkpoint}, node errors retried {retried}"
+            );
+            if checkpoint > before && checkpoint < target as i64 {
+                killed_mid_scan += 1;
+            }
+            break;
+        }
     }
     assert!(
-        last_checkpoint > restore() as i64,
-        "the victim made progress before it was killed"
+        killed_mid_scan >= 3,
+        "the child must be killed in the middle of a progressing scan ({killed_mid_scan})"
     );
     let victim_store = open_store(&victim, &acct);
     scan_to(&victim_store, &acct, &node, target, &AtomicBool::new(false)).await;
@@ -320,6 +417,6 @@ async fn killed_process_resumes_without_loss() {
     assert_eq!(
         snapshot(&victim_store),
         want,
-        "a scan killed four times ends exactly where an uninterrupted scan ends"
+        "a repeatedly killed scan ends exactly where an uninterrupted scan ends"
     );
 }
