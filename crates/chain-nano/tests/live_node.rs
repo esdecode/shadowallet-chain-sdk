@@ -3,10 +3,13 @@
 //! NANO_RPC=http://127.0.0.1:17076 NANO_NET=test cargo test -p shadowallet-chain-nano --test live_node -- --ignored --nocapture
 //! NANO_NET is one of live | test | beta and must match what the node reports.
 
+#[path = "../../../test-support/net_guard.rs"]
+mod net_guard;
+
 use shadowallet_chain_nano::*;
 
 fn rpc() -> NanoRpc {
-    NanoRpc::new(&std::env::var("NANO_RPC").unwrap()).unwrap()
+    NanoRpc::new(&net_guard::local(std::env::var("NANO_RPC").unwrap())).unwrap()
 }
 
 fn expected() -> NetworkKind {

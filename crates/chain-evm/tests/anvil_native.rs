@@ -1,5 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "../../../test-support/net_guard.rs"]
+mod net_guard;
+
 use shadowallet_chain_evm::{
     ANVIL, Address, EvmAccount, EvmProvider, EvmStore, HistorySource, LocalHistory,
     TransactionDraft, U256, checksum_address, prepare_native_transfer_with_nonce,
@@ -14,7 +17,9 @@ const ANVIL_KEY: [u8; 32] = [
 #[tokio::test]
 #[ignore = "requires Anvil on ANVIL_RPC_URL"]
 async fn anvil_native_transfer_end_to_end() {
-    let url = std::env::var("ANVIL_RPC_URL").unwrap_or_else(|_| "http://127.0.0.1:8545".to_owned());
+    let url = net_guard::local(
+        std::env::var("ANVIL_RPC_URL").unwrap_or_else(|_| "http://127.0.0.1:8545".to_owned()),
+    );
     let provider = EvmProvider::connect(ANVIL, &url).await.expect("connect");
     let account = EvmAccount::from_private_key(ANVIL, &ANVIL_KEY, 0).expect("account");
     assert_eq!(

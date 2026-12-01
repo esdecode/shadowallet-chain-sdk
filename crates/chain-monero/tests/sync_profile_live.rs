@@ -5,6 +5,9 @@
 //! view key, and the node round-trip time of one trivial request. Nothing is written, nothing is signed.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "../../../test-support/net_guard.rs"]
+mod net_guard;
+
 use std::time::Instant;
 
 use monero_wallet::{
@@ -25,6 +28,7 @@ fn account() -> MoneroAccount {
 #[tokio::test]
 #[ignore = "network"]
 async fn where_the_time_goes() {
+    net_guard::manual_mainnet(NODE);
     let node = connect(MAINNET, NODE, None).await.unwrap();
     let tip = node.daemon.latest_block_number().await.unwrap();
     // round trip of the cheapest request

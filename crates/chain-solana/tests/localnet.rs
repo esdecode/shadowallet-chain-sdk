@@ -9,6 +9,9 @@
 //!   docker run -d --name uw-sol-validator -p 8899:8899 solanalabs/solana:v1.18.26 \
 //!       solana-test-validator --reset --bind-address 0.0.0.0
 
+#[path = "../../../test-support/net_guard.rs"]
+mod net_guard;
+
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{Signer, SigningKey};
@@ -20,7 +23,7 @@ use shadowallet_chain_solana::{
 };
 
 fn rpc() -> SolanaRpc {
-    let url = std::env::var("SOLANA_RPC_URL").expect("SOLANA_RPC_URL");
+    let url = net_guard::local(std::env::var("SOLANA_RPC_URL").expect("SOLANA_RPC_URL"));
     SolanaRpc::http(&url, SolanaNetwork::Localnet).unwrap()
 }
 

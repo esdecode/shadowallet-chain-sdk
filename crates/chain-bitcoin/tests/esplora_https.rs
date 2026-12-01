@@ -1,10 +1,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "../../../test-support/net_guard.rs"]
+mod net_guard;
+
 use shadowallet_chain_bitcoin::{AddressKind, BitcoinEngine, BtcNetwork, WatchDescriptors};
 
 #[test]
 #[ignore = "requires public HTTPS Esplora network access; read-only"]
 fn esplora_https_fee_estimates_verify_tls() {
+    net_guard::manual_mainnet("https://blockstream.info/api");
     let estimates = BitcoinEngine::estimate_fees_esplora("https://blockstream.info/api")
         .expect("HTTPS Esplora fee estimates");
     assert!(estimates.economy_sat_vb >= 1);
@@ -15,6 +19,7 @@ fn esplora_https_fee_estimates_verify_tls() {
 #[test]
 #[ignore = "requires public HTTPS Esplora network access; read-only"]
 fn esplora_full_scan_reaches_tip() {
+    net_guard::manual_mainnet("https://blockstream.info/api");
     let xpub = "xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8";
     let descriptors = WatchDescriptors {
         network: BtcNetwork::Mainnet,

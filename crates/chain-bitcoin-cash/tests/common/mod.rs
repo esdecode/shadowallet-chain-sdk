@@ -3,13 +3,16 @@
 
 //! Shared Bitcoin Cash Node regtest helpers.
 
+#[path = "../../../../test-support/net_guard.rs"]
+mod net_guard;
+
 use std::env;
 
 use bdk_bitcoind_rpc::bitcoincore_rpc::{Auth, Client, RpcApi};
 use serde_json::{Value, json};
 
 pub fn base_url() -> String {
-    env::var("BCH_RPC_URL").expect("BCH_RPC_URL must point at BCHN regtest")
+    net_guard::local(env::var("BCH_RPC_URL").expect("BCH_RPC_URL must point at BCHN regtest"))
 }
 
 fn auth() -> Auth {

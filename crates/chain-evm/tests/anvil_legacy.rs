@@ -1,5 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "../../../test-support/net_guard.rs"]
+mod net_guard;
+
 use shadowallet_chain_evm::{Address, U256};
 use shadowallet_chain_evm::{BSC, EvmAccount, EvmProvider, EvmTxType, prepare_native_transfer};
 
@@ -11,8 +14,9 @@ const ANVIL_KEY: [u8; 32] = [
 #[tokio::test]
 #[ignore = "requires Anvil with chain id 56 on ANVIL_BSC_RPC_URL"]
 async fn anvil_legacy_eip155_transfer_end_to_end() {
-    let url =
-        std::env::var("ANVIL_BSC_RPC_URL").unwrap_or_else(|_| "http://127.0.0.1:8546".to_owned());
+    let url = net_guard::local(
+        std::env::var("ANVIL_BSC_RPC_URL").unwrap_or_else(|_| "http://127.0.0.1:8546".to_owned()),
+    );
     let provider = EvmProvider::connect(BSC, &url).await.expect("connect");
     let account = EvmAccount::from_private_key(BSC, &ANVIL_KEY, 0).expect("account");
     let recipient = Address::from([0x44u8; 20]);

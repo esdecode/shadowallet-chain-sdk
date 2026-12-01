@@ -7,6 +7,9 @@
 //! current protocol. Nothing is signed or sent; only block numbers are requested from the node.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "../../../test-support/net_guard.rs"]
+mod net_guard;
+
 use std::time::Instant;
 
 use monero_wallet::interface::ProvidesBlockchainMeta;
@@ -46,6 +49,7 @@ async fn json_rpc(method: &str) -> serde_json::Value {
 #[tokio::test]
 #[ignore = "network"]
 async fn mainnet_identity_is_enforced_and_the_protocol_is_the_supported_one() {
+    net_guard::manual_mainnet(NODE);
     // the right network connects; every other network is refused for the same node
     let node = connect(MAINNET, NODE, None).await.unwrap();
     assert!(matches!(
@@ -80,6 +84,7 @@ async fn mainnet_identity_is_enforced_and_the_protocol_is_the_supported_one() {
 #[tokio::test]
 #[ignore = "network"]
 async fn real_mainnet_blocks_are_scanned_checkpointed_and_resumed() {
+    net_guard::manual_mainnet(NODE);
     let node = connect(MAINNET, NODE, None).await.unwrap();
     let tip = node.daemon.latest_block_number().await.unwrap() as u64;
     let dir = tempfile::tempdir().unwrap();
@@ -128,6 +133,7 @@ async fn real_mainnet_blocks_are_scanned_checkpointed_and_resumed() {
 #[tokio::test]
 #[ignore = "network"]
 async fn the_default_build_refuses_to_prepare_a_mainnet_send() {
+    net_guard::manual_mainnet(NODE);
     let node = connect(MAINNET, NODE, None).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let acct = account();
@@ -150,6 +156,7 @@ async fn the_default_build_refuses_to_prepare_a_mainnet_send() {
 #[tokio::test]
 #[ignore = "network"]
 async fn mainnet_scan_throughput_400_blocks() {
+    net_guard::manual_mainnet(NODE);
     let node = connect(MAINNET, NODE, None).await.unwrap();
     let tip = node.daemon.latest_block_number().await.unwrap() as u64;
     let dir = tempfile::tempdir().unwrap();

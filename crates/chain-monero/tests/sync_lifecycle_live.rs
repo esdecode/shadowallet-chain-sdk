@@ -10,6 +10,9 @@
 //! The same test binary is pushed to Android (`cargo ndk ... test --no-run`) and run with `adb shell`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "../../../test-support/net_guard.rs"]
+mod net_guard;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -52,7 +55,9 @@ fn account() -> MoneroAccount {
 
 async fn node() -> Node {
     if let Ok(url) = std::env::var("XMR_NODE") {
-        return connect(STAGENET, &url, None).await.unwrap();
+        return connect(STAGENET, &net_guard::endpoint(url), None)
+            .await
+            .unwrap();
     }
     for url in NODES {
         if let Ok(n) = connect(STAGENET, url, None).await {

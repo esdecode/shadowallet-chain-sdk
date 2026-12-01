@@ -2,8 +2,8 @@
 //! address format): scan, spendable outputs, proposal, local signing, the daemon's own consensus validation, persistence,
 //! confirmation and the recipient's independent scan.
 //!
-//! Skipped unless `SHADOWALLET_MONEROD` names a `monerod` executable. Run with
-//! `cargo test -p shadowallet-chain-monero --features mainnet-send --test regtest_lifecycle -- --nocapture`.
+//! Every node-backed test is `#[ignore]`d; when run, it fails unless `SHADOWALLET_MONEROD` names a working `monerod`:
+//! `cargo test -p shadowallet-chain-monero --features mainnet-send --test regtest_lifecycle -- --ignored --nocapture`.
 #![cfg(feature = "mainnet-send")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -40,19 +40,17 @@ fn open_store(dir: &std::path::Path, name: &str, acct: &MoneroAccount) -> Monero
     store
 }
 
-async fn chain_with_funds() -> Option<(Monerod, tempfile::TempDir)> {
-    let d = Monerod::start().await?;
+async fn chain_with_funds() -> (Monerod, tempfile::TempDir) {
+    let d = Monerod::start().await;
     d.generate(&sender().primary_address().to_string(), 400)
         .await;
-    Some((d, tempfile::tempdir().unwrap()))
+    (d, tempfile::tempdir().unwrap())
 }
 
 #[tokio::test]
+#[ignore = "needs a real monerod: set SHADOWALLET_MONEROD and pass --ignored"]
 async fn the_full_lifecycle_is_accepted_by_a_real_monerod_and_confirmed() {
-    let Some((d, dir)) = chain_with_funds().await else {
-        eprintln!("SKIPPED: SHADOWALLET_MONEROD is not set");
-        return;
-    };
+    let (d, dir) = chain_with_funds().await;
     let (acct, rcpt) = (sender(), recipient());
     let node = connect(MAINNET, &d.url, None).await.unwrap();
     let store = open_store(dir.path(), "sender.db", &acct);
@@ -237,11 +235,9 @@ async fn built(
 use monero_wallet::transaction::Transaction;
 
 #[tokio::test]
+#[ignore = "needs a real monerod: set SHADOWALLET_MONEROD and pass --ignored"]
 async fn the_daemon_refuses_every_tampered_transaction_and_accepts_the_genuine_one() {
-    let Some((d, dir)) = chain_with_funds().await else {
-        eprintln!("SKIPPED: SHADOWALLET_MONEROD is not set");
-        return;
-    };
+    let (d, dir) = chain_with_funds().await;
     let acct = sender();
     let node = connect(MAINNET, &d.url, None).await.unwrap();
     let store = open_store(dir.path(), "s.db", &acct);
@@ -289,12 +285,10 @@ async fn the_daemon_refuses_every_tampered_transaction_and_accepts_the_genuine_o
 }
 
 #[tokio::test]
+#[ignore = "needs a real monerod: set SHADOWALLET_MONEROD and pass --ignored"]
 async fn an_uncertain_broadcast_keeps_the_coins_reserved_across_a_restart_until_the_chain_decides()
 {
-    let Some((d, dir)) = chain_with_funds().await else {
-        eprintln!("SKIPPED: SHADOWALLET_MONEROD is not set");
-        return;
-    };
+    let (d, dir) = chain_with_funds().await;
     let acct = sender();
     let direct = connect(MAINNET, &d.url, None).await.unwrap();
     let fault = proxy::FaultProxy::start(&d.url);
@@ -358,12 +352,10 @@ async fn an_uncertain_broadcast_keeps_the_coins_reserved_across_a_restart_until_
 }
 
 #[tokio::test]
+#[ignore = "needs a real monerod: set SHADOWALLET_MONEROD and pass --ignored"]
 async fn a_transaction_the_daemon_never_saw_stays_pending_and_reserved_while_a_prepared_only_proposal_is_released_on_restart()
  {
-    let Some((d, dir)) = chain_with_funds().await else {
-        eprintln!("SKIPPED: SHADOWALLET_MONEROD is not set");
-        return;
-    };
+    let (d, dir) = chain_with_funds().await;
     let acct = sender();
     let direct = connect(MAINNET, &d.url, None).await.unwrap();
     let fault = proxy::FaultProxy::start(&d.url);
@@ -419,11 +411,9 @@ async fn a_transaction_the_daemon_never_saw_stays_pending_and_reserved_while_a_p
 }
 
 #[tokio::test]
+#[ignore = "needs a real monerod: set SHADOWALLET_MONEROD and pass --ignored"]
 async fn coin_control_refuses_locked_spent_unknown_and_duplicate_outputs() {
-    let Some((d, dir)) = chain_with_funds().await else {
-        eprintln!("SKIPPED: SHADOWALLET_MONEROD is not set");
-        return;
-    };
+    let (d, dir) = chain_with_funds().await;
     let acct = sender();
     let node = connect(MAINNET, &d.url, None).await.unwrap();
     let store = open_store(dir.path(), "s.db", &acct);
@@ -495,12 +485,10 @@ async fn coin_control_refuses_locked_spent_unknown_and_duplicate_outputs() {
 }
 
 #[tokio::test]
+#[ignore = "needs a real monerod: set SHADOWALLET_MONEROD and pass --ignored"]
 async fn a_chain_reorganisation_after_confirmation_returns_the_spend_to_pending_and_keeps_the_inputs_reserved()
  {
-    let Some((d, dir)) = chain_with_funds().await else {
-        eprintln!("SKIPPED: SHADOWALLET_MONEROD is not set");
-        return;
-    };
+    let (d, dir) = chain_with_funds().await;
     let acct = sender();
     let node = connect(MAINNET, &d.url, None).await.unwrap();
     let store = open_store(dir.path(), "s.db", &acct);
@@ -553,12 +541,10 @@ async fn a_chain_reorganisation_after_confirmation_returns_the_spend_to_pending_
 }
 
 #[tokio::test]
+#[ignore = "needs a real monerod: set SHADOWALLET_MONEROD and pass --ignored"]
 async fn an_old_pending_transaction_is_expired_only_when_the_node_knows_neither_it_nor_a_spend_of_its_inputs()
  {
-    let Some((d, dir)) = chain_with_funds().await else {
-        eprintln!("SKIPPED: SHADOWALLET_MONEROD is not set");
-        return;
-    };
+    let (d, dir) = chain_with_funds().await;
     let acct = sender();
     let direct = connect(MAINNET, &d.url, None).await.unwrap();
     let fault = proxy::FaultProxy::start(&d.url);
@@ -676,11 +662,9 @@ async fn an_old_pending_transaction_is_expired_only_when_the_node_knows_neither_
 /// and a fresh store restored from the seed alone (it knows only account 0) rediscovers them, including an account that is
 /// reachable only because the watched range grows while the scan is running.
 #[tokio::test]
+#[ignore = "needs a real monerod: set SHADOWALLET_MONEROD and pass --ignored"]
 async fn funds_in_several_accounts_are_attributed_and_recovered_from_the_seed() {
-    let Some((d, dir)) = chain_with_funds().await else {
-        eprintln!("SKIPPED: SHADOWALLET_MONEROD is not set");
-        return;
-    };
+    let (d, dir) = chain_with_funds().await;
     let (acct, rcpt) = (sender(), recipient());
     let node = connect(MAINNET, &d.url, None).await.unwrap();
     let store = open_store(dir.path(), "sender.db", &acct);
@@ -750,11 +734,9 @@ async fn funds_in_several_accounts_are_attributed_and_recovered_from_the_seed() 
 /// Funds beyond the default lookahead are not found by a restore with the defaults, and are found after the user widens the
 /// lookahead and rescans. Nothing is silently skipped: the wallet's own account count tells what it looked at.
 #[tokio::test]
+#[ignore = "needs a real monerod: set SHADOWALLET_MONEROD and pass --ignored"]
 async fn widening_the_lookahead_and_rescanning_finds_funds_beyond_the_default() {
-    let Some((d, dir)) = chain_with_funds().await else {
-        eprintln!("SKIPPED: SHADOWALLET_MONEROD is not set");
-        return;
-    };
+    let (d, dir) = chain_with_funds().await;
     let (acct, rcpt) = (sender(), recipient());
     let node = connect(MAINNET, &d.url, None).await.unwrap();
     let store = open_store(dir.path(), "sender.db", &acct);
@@ -795,4 +777,11 @@ async fn widening_the_lookahead_and_rescanning_finds_funds_beyond_the_default() 
     assert_eq!(restored.account_count().unwrap(), 21);
     let o = restored.outputs().unwrap().into_iter().next().unwrap();
     assert_eq!(o.subaddress, Some((20, 300)));
+}
+
+#[test]
+fn a_missing_node_is_a_failure_never_a_silent_pass() {
+    for configured in [None, Some(std::ffi::OsString::from("no-such-monerod"))] {
+        assert!(std::panic::catch_unwind(move || monerod::require_monerod(configured)).is_err());
+    }
 }

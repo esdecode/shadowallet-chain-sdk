@@ -231,6 +231,10 @@ pub const fn capabilities() -> [Capability; 15] {
 }
 
 #[cfg(test)]
+#[path = "../../../test-support/net_guard.rs"]
+mod net_guard;
+
+#[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
@@ -300,11 +304,13 @@ mod tests {
         assert!(caps.iter().all(|c| !c.reason.is_empty()));
     }
 
-    /// Read-only query of the public mainnet node (no funds, no keys, no transaction).
+    use crate::net_guard;
+
+    /// Read-only query of the public mainnet node (no funds, no keys, no transaction). Manual probe only.
     #[tokio::test]
     #[ignore = "network"]
     async fn the_public_node_answers() {
-        let info = Daemon::new("https://node.zano.org:443")
+        let info = Daemon::new(&net_guard::manual_mainnet("https://node.zano.org:443"))
             .unwrap()
             .info()
             .await

@@ -5,7 +5,7 @@
 //! every submitted transaction (rings, signatures, range proofs, fee, key images) with its own consensus code. Nothing here
 //! touches a public network: the daemon runs offline on 127.0.0.1 with a throw-away data directory.
 //!
-//! Tests that need it are skipped (reported as such) unless `SHADOWALLET_MONEROD` names the `monerod` executable.
+//! Tests that need it are `#[ignore]`d; when run, they fail unless `SHADOWALLET_MONEROD` names the `monerod` executable.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::net::TcpListener;
@@ -29,15 +29,28 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// The executable named by `SHADOWALLET_MONEROD`, or `None` (the caller skips).
-pub fn monerod_path() -> Option<PathBuf> {
-    let p = PathBuf::from(std::env::var_os("SHADOWALLET_MONEROD")?);
-    p.is_file().then_some(p)
+/// The executable named by `SHADOWALLET_MONEROD`. Panics when there is none: a test that needs a node must never
+/// report success without one.
+pub fn require_monerod(configured: Option<std::ffi::OsString>) -> PathBuf {
+    let path = PathBuf::from(configured.expect(
+        "SHADOWALLET_MONEROD must name a monerod executable; this test cannot pass without a real node",
+    ));
+    assert!(
+        path.is_file(),
+        "SHADOWALLET_MONEROD is not a file: {}",
+        path.display()
+    );
+    path
 }
 
 impl Monerod {
-    pub async fn start() -> Option<Monerod> {
-        let exe = monerod_path()?;
+    pub async fn start() -> Monerod {
+        let exe = require_monerod(std::env::var_os("SHADOWALLET_MONEROD"));
+        let version = Command::new(&exe)
+            .arg("--version")
+            .output()
+            .expect("monerod --version")
+            .stdout;
         let dir = tempfile::tempdir().unwrap();
         let rpc_port = free_port();
         let p2p_port = free_port();
@@ -75,7 +88,12 @@ impl Monerod {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if me.get_height().await.is_some() {
-                return Some(me);
+                eprintln!(
+                    "MONEROD started: {} | rpc 127.0.0.1:{} | --regtest --offline",
+                    String::from_utf8_lossy(&version).trim(),
+                    me.rpc_port
+                );
+                return me;
             }
             assert!(Instant::now() < deadline, "monerod did not come up");
             tokio::time::sleep(Duration::from_millis(300)).await;

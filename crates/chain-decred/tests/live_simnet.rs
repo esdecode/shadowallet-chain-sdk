@@ -6,11 +6,20 @@
 //! DCRD_URL=https://localhost:19556 DCRD_CERT=C:\w_dcrd\rpc.cert DCRD_SEED=<64-byte bip39 seed hex> \
 //!   cargo test -p shadowallet-chain-decred --test live_simnet -- --ignored --nocapture
 
+#[path = "../../../test-support/net_guard.rs"]
+mod net_guard;
+
 use shadowallet_chain_decred::*;
 
 fn rpc() -> DcrdRpc {
     let cert = std::fs::read(std::env::var("DCRD_CERT").unwrap()).unwrap();
-    DcrdRpc::new(&std::env::var("DCRD_URL").unwrap(), "u", "p", Some(&cert)).unwrap()
+    DcrdRpc::new(
+        &net_guard::local(std::env::var("DCRD_URL").unwrap()),
+        "u",
+        "p",
+        Some(&cert),
+    )
+    .unwrap()
 }
 
 async fn generate(blocks: u32) {

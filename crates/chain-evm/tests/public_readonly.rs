@@ -1,5 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "../../../test-support/net_guard.rs"]
+mod net_guard;
+
 use shadowallet_chain_evm::Address;
 use shadowallet_chain_evm::{
     ARBITRUM, BASE, BSC, EvmChain, EvmProvider, OPTIMISM, POLYGON, SEPOLIA,
@@ -8,6 +11,7 @@ use shadowallet_chain_evm::{
 #[tokio::test]
 #[ignore = "requires public RPC network access; read-only"]
 async fn public_networks_are_read_only_usable() {
+    net_guard::manual_mainnet("public mainnet EVM RPCs");
     let cases: &[(EvmChain, &str)] = &[
         (SEPOLIA, "https://ethereum-sepolia-rpc.publicnode.com"),
         (POLYGON, "https://polygon-bor-rpc.publicnode.com"),

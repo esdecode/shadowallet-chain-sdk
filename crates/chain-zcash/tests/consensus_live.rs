@@ -7,6 +7,9 @@
 //! release record states what is known, not assumed. Nothing is signed or sent.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "../../../test-support/net_guard.rs"]
+mod net_guard;
+
 use shadowallet_chain_zcash::*;
 use zcash_client_backend::proto::service::Empty;
 use zcash_protocol::consensus::{BlockHeight, BranchId, NetworkUpgrade, Parameters};
@@ -65,5 +68,5 @@ async fn the_sdk_consensus_rules_equal_the_live_testnet() {
 #[tokio::test]
 #[ignore = "network"]
 async fn the_sdk_consensus_rules_equal_the_live_mainnet() {
-    check(MAINNET, "https://zec.rocks:443").await;
+    check(MAINNET, &net_guard::manual_mainnet("https://zec.rocks:443")).await;
 }
