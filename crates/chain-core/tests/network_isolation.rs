@@ -3,6 +3,8 @@
 
 #[path = "../../../test-support/net_guard.rs"]
 mod net_guard;
+#[path = "../../../test-support/mainnet_scan.rs"]
+mod mainnet_scan;
 
 use std::path::{Path, PathBuf};
 
@@ -138,30 +140,7 @@ fn test_code<'a>(relative: &str, text: &'a str) -> &'a str {
     }
 }
 
-fn urls(line: &str) -> Vec<&str> {
-    let mut found = Vec::new();
-    for scheme in [
-        "http://",
-        "https://",
-        "ws://",
-        "wss://",
-        "ssl://",
-        "tcp://",
-        "electrum://",
-    ] {
-        for (at, _) in line.match_indices(scheme) {
-            let rest = &line[at..];
-            let end = rest
-                .find(['"', '\'', ' ', '`', ')', ',', ';', '<', '>'])
-                .unwrap_or(rest.len());
-            // a bare scheme or a template (`http://{host}`) names no service
-            if end > scheme.len() && !rest[scheme.len()..end].starts_with(['{', '$']) {
-                found.push(&rest[..end]);
-            }
-        }
-    }
-    found
-}
+use mainnet_scan::urls;
 
 #[test]
 fn no_test_source_names_a_mainnet_service_or_takes_an_unchecked_endpoint() {
@@ -179,9 +158,11 @@ fn no_test_source_names_a_mainnet_service_or_takes_an_unchecked_endpoint() {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        // the guard and this test list the addresses they refuse
+        // the guard and these tests list the addresses they refuse
         if relative.ends_with("test-support/net_guard.rs")
+            || relative.ends_with("test-support/mainnet_scan.rs")
             || relative.ends_with("tests/network_isolation.rs")
+            || relative.ends_with("tests/mainnet_guard_matrix.rs")
         {
             continue;
         }

@@ -93,3 +93,26 @@ pub fn manual_mainnet(url: impl AsRef<str>) -> String {
     }
     url.to_owned()
 }
+
+/// EVM chain IDs of a real mainnet, as published by each chain's own explorer/docs. This is a SECONDARY check:
+/// the endpoint allowlist above (`endpoint`/`is_testnet`/`is_loopback`) is what a test must pass; a chain ID is
+/// easy to spoof (anyone can claim to be chain 1) and is never sufficient on its own. Use `chain_id` alongside
+/// `endpoint`/`local`, never instead of them, when a test also carries a chain ID (e.g. an EVM provider).
+pub const MAINNET_EVM_CHAIN_IDS: &[u64] = &[
+    1,      // Ethereum
+    56,     // BNB Smart Chain
+    137,    // Polygon
+    43_114, // Avalanche C-Chain
+    42_161, // Arbitrum One
+    10,     // Optimism
+    8_453,  // Base
+];
+
+/// Refuses a known-mainnet EVM chain ID. Returns the id unchanged otherwise, so call sites can inline it.
+pub fn chain_id(id: u64) -> u64 {
+    assert!(
+        !MAINNET_EVM_CHAIN_IDS.contains(&id),
+        "network isolation: chain id {id} is a known EVM mainnet; automated tests must not use it"
+    );
+    id
+}
