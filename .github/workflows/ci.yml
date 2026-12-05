@@ -23,6 +23,10 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Network isolation pre-test check (fail fast if a mainnet endpoint leaked into the environment)
+        run: pwsh -NoProfile -File scripts/check-test-network-env.ps1
+      - name: Network isolation guard (must run, and pass, before any other test touches the network)
+        run: cargo test -p shadowallet-chain-core --test network_isolation --test mainnet_guard_matrix
       - run: cargo test --workspace
       - run: cargo doc --workspace --no-deps
 
