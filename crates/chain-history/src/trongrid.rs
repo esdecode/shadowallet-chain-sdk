@@ -79,6 +79,7 @@ impl TronGridSource {
             added,
             progress_percent: None,
             indexed_to_block: None,
+            coverage_note: None,
         }
     }
 

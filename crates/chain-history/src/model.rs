@@ -170,6 +170,10 @@ pub struct SyncReport {
     pub progress_percent: Option<u8>,
     /// The newest block the source has indexed, when it says so.
     pub indexed_to_block: Option<u64>,
+    /// A structural gap of this source, true regardless of how this particular call went (unlike
+    /// [`SyncState::SourceIncomplete`], which is the service saying one sync is not finished yet). `None` when the
+    /// source does not know of one. Set every call, not only on success, so a transient error never hides it.
+    pub coverage_note: Option<&'static str>,
 }
 
 impl SyncReport {
@@ -187,6 +191,7 @@ impl SyncReport {
             added,
             progress_percent: None,
             indexed_to_block: None,
+            coverage_note: None,
         }
     }
 }

@@ -118,6 +118,7 @@ impl EtherscanSource {
                 added,
                 progress_percent: None,
                 indexed_to_block: None,
+                coverage_note: None,
             },
             Err(e) => SyncReport::from_error(&e, added),
         }

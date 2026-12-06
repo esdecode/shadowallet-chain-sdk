@@ -23,12 +23,23 @@ fn tx(n: u64, block: u64, outgoing: bool) -> Value {
         "gasPrice": "1000000000", "input": "0x"})
 }
 
+/// A value moved by a contract inside some other top-level transaction (`txlistinternal`'s own shape: no gas
+/// price/limit of its own, since the top-level transaction already pays the fee).
+fn internal_tx(n: u64, block: u64, outgoing: bool, value: u64) -> Value {
+    let (from, to) = if outgoing { (ME, OTHER) } else { (OTHER, ME) };
+    json!({"hash": hash(n), "blockNumber": block.to_string(), "timeStamp": (block * 12).to_string(),
+        "from": from, "to": to, "value": value.to_string(), "isError": "0", "type": "call"})
+}
+
 #[derive(Default)]
 struct Chain {
     txs: Vec<Value>,
     tokens: Vec<Value>,
+    internals: Vec<Value>,
     /// Answer `tokentx` as a partially indexed range (status "2").
     tokens_partial: bool,
+    /// Answer `txlistinternal` as a partially indexed range (status "2").
+    internals_partial: bool,
     /// When set, every request gets this raw HTTP answer.
     broken: Option<(u16, String)>,
     queries: Vec<String>,
@@ -45,16 +56,19 @@ fn answer(chain: &Chain, query: &str) -> (u16, String) {
             .unwrap_or_default()
             .to_owned()
     };
-    let list =
-        match param("action").as_str() {
-            "txlist" => &chain.txs,
-            "tokentx" => &chain.tokens,
-            _ => return (
+    let action = param("action");
+    let list = match action.as_str() {
+        "txlist" => &chain.txs,
+        "tokentx" => &chain.tokens,
+        "txlistinternal" => &chain.internals,
+        _ => {
+            return (
                 200,
                 json!({"status": "0", "message": "No internal transactions found", "result": []})
                     .to_string(),
-            ),
-        };
+            );
+        }
+    };
     let start: u64 = param("startblock").parse().unwrap();
     let end: u64 = param("endblock").parse().unwrap();
     let page: usize = param("page").parse().unwrap();
@@ -73,7 +87,7 @@ fn answer(chain: &Chain, query: &str) -> (u16, String) {
         .skip((page - 1) * offset)
         .take(offset)
         .collect();
-    if chain.tokens_partial && param("action") == "tokentx" {
+    if (chain.tokens_partial && action == "tokentx") || (chain.internals_partial && action == "txlistinternal") {
         let body = json!({"status": "2", "message": "Some transfers have not yet been processed", "result": rows});
         return (200, body.to_string());
     }
@@ -366,6 +380,47 @@ async fn an_unreachable_service_is_a_failure_without_the_url() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+#[tokio::test]
+async fn internal_transfers_are_read_both_ways_and_their_partial_indexing_is_named() {
+    let chain = Arc::new(Mutex::new(Chain {
+        txs: vec![tx(1, 10, true)],
+        internals: vec![
+            internal_tx(2, 11, true, 100),
+            internal_tx(3, 12, false, 200),
+            // Contract creations and delegate calls with nothing moved are not history.
+            internal_tx(4, 13, true, 0),
+        ],
+        ..Default::default()
+    }));
+    let url = serve(chain.clone()).await;
+    let source = EtherscanSource::new(&url, None).unwrap();
+    let mut cache = HistoryCache::open_in_memory().unwrap();
+    assert_eq!(
+        source
+            .sync(&mut cache, "e|me", ME, Budget::default())
+            .await
+            .state,
+        SyncState::Complete
+    );
+    let rows = cache.records("e|me", 10_000).unwrap();
+    let internals: Vec<_> = rows.iter().filter(|r| r.kind == Kind::Internal).collect();
+    assert_eq!(internals.len(), 2, "the zero-value internal call moved nothing");
+    assert!(internals.iter().any(|r| r.from == ME && r.to == OTHER && r.value == "100"));
+    assert!(internals.iter().any(|r| r.from == OTHER && r.to == ME && r.value == "200"));
+
+    // The service has not finished indexing this account's internal transfers specifically; a retry re-reads
+    // just that part, without losing what native/token streams already found.
+    chain.lock().unwrap().internals_partial = true;
+    let report = source.sync(&mut cache, "e|me", ME, Budget::default()).await;
+    match &report.state {
+        SyncState::SourceIncomplete { message } => {
+            assert!(message.contains("internal transfers"), "{message}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(cache.records("e|me", 10_000).unwrap().len(), 3, "1 native + 2 internal, no loss");
 }
 
 #[test]

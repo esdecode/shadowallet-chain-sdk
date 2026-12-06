@@ -17,6 +17,12 @@ const MARGIN: u64 = 64;
 const MAX_BODY: usize = 32 * 1024 * 1024;
 const TRANSFER_TOPIC: &str = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 
+/// This source never reads internal (contract-to-contract) value transfers, on every call, win or lose: a wallet
+/// backed by it under-reports value moved through contracts (DEX swaps, multisig forwarders, and the like).
+pub const MISSING_INTERNAL_TRANSFERS: &str =
+    "this history source does not report internal value transfers made by contracts (for example, funds moved by a \
+     swap or a multisig); only direct transactions and token transfers are covered";
+
 pub struct SqdSource {
     base: String,
     client: reqwest::Client,
@@ -116,11 +122,15 @@ impl SqdSource {
                 added,
                 progress_percent: None,
                 indexed_to_block: None,
+                coverage_note: None,
             },
             Err(e) => SyncReport::from_error(&e, added),
         };
         report.progress_percent = progress;
         report.indexed_to_block = position.map(|(_, head)| head);
+        // A structural gap of this source, not a transient outcome of this one call: set on every call, including
+        // a failed one, so a retry or an error never makes it look like it went away.
+        report.coverage_note = Some(MISSING_INTERNAL_TRANSFERS);
         report
     }
 
@@ -340,13 +350,223 @@ pub(crate) fn parse_stream(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
     use super::*;
 
     const ME: &str = "0x1111111111111111111111111111111111111111";
     const OTHER: &str = "0x2222222222222222222222222222222222222222";
+    const TOKEN: &str = "0x3333333333333333333333333333333333333333";
 
     fn topic(a: &str) -> String {
         format!("0x{}{}", "0".repeat(24), &a[2..])
+    }
+
+    fn hash(n: u64) -> String {
+        format!("0x{n:064x}")
+    }
+
+    /// One indexed block, as the portal's `/stream` would describe it.
+    #[derive(Default, Clone)]
+    struct Block {
+        number: u64,
+        txs: Vec<Value>,
+        logs: Vec<Value>,
+    }
+
+    /// A fake SQD Portal: `/head` and `/stream` of a fixed, in-memory block range. `/stream` returns at most
+    /// `chunk` matching blocks per call (real portals stream a bounded amount per response too), so a long history
+    /// exercises the same budgeted, multi-call path as the real client.
+    #[derive(Default)]
+    struct Chain {
+        blocks: Vec<Block>,
+        head: u64,
+        chunk: usize,
+        broken: Option<(u16, String)>,
+        stream_calls: usize,
+    }
+
+    fn native_tx(n: u64, block: u64, index: u64, outgoing: bool, value: u64) -> Value {
+        let (from, to) = if outgoing { (ME, OTHER) } else { (OTHER, ME) };
+        let _ = block;
+        json!({"transactionIndex": index, "hash": hash(n), "from": from, "to": to,
+            "value": format!("0x{value:x}"), "status": 1, "gasUsed": "0x5208",
+            "effectiveGasPrice": "0x3b9aca00"})
+    }
+
+    fn token_log(index: u64, outgoing: bool, value: u64) -> Value {
+        let (from, to) = if outgoing { (ME, OTHER) } else { (OTHER, ME) };
+        json!({"transactionIndex": index, "logIndex": 0, "address": TOKEN,
+            "topics": [TRANSFER_TOPIC, topic(from), topic(to)], "data": format!("0x{value:064x}")})
+    }
+
+    fn head_body(chain: &Chain) -> (u16, String) {
+        (200, json!({"number": chain.head}).to_string())
+    }
+
+    fn stream_body(chain: &mut Chain, from: u64, to: u64) -> (u16, String) {
+        chain.stream_calls += 1;
+        let matching: Vec<&Block> = chain
+            .blocks
+            .iter()
+            .filter(|b| b.number >= from && b.number <= to)
+            .collect();
+        let chunk = chain.chunk.max(1);
+        let taken: Vec<&Block> = matching.iter().take(chunk).copied().collect();
+        if taken.is_empty() {
+            // Nothing at all in range: the portal still names the end of what it covered.
+            return (200, json!({"header": {"number": to, "timestamp": to * 12}}).to_string());
+        }
+        let mut lines: Vec<String> = taken
+            .iter()
+            .map(|b| {
+                json!({"header": {"number": b.number, "timestamp": b.number * 12},
+                    "transactions": b.txs, "logs": b.logs})
+                .to_string()
+            })
+            .collect();
+        let covered_all = taken.len() == matching.len();
+        let last_taken = taken.last().unwrap().number;
+        if covered_all && last_taken < to {
+            lines.push(json!({"header": {"number": to, "timestamp": to * 12}}).to_string());
+        }
+        (200, lines.join("\n"))
+    }
+
+    async fn serve(chain: Arc<Mutex<Chain>>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let chain = chain.clone();
+                tokio::spawn(async move {
+                    let mut buffer = vec![0u8; 16384];
+                    let n = socket.read(&mut buffer).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..n]).into_owned();
+                    let mut head_line = request.lines().next().unwrap_or("").split_whitespace();
+                    let method = head_line.next().unwrap_or("");
+                    let path = head_line.next().unwrap_or("");
+                    let (status, body) = {
+                        let mut chain = chain.lock().unwrap();
+                        if let Some(broken) = chain.broken.clone() {
+                            broken
+                        } else if method == "GET" && path.ends_with("/head") {
+                            head_body(&chain)
+                        } else if method == "POST" && path.ends_with("/stream") {
+                            let json_start = request.find("\r\n\r\n").map(|i| i + 4).unwrap_or(request.len());
+                            let v: Value = serde_json::from_str(&request[json_start..]).unwrap();
+                            let from = v["fromBlock"].as_u64().unwrap();
+                            let to = v["toBlock"].as_u64().unwrap();
+                            stream_body(&mut chain, from, to)
+                        } else {
+                            (404, String::new())
+                        }
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/x-ndjson\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        url
+    }
+
+    fn small() -> Budget {
+        Budget {
+            max_requests: 3,
+            max_time: std::time::Duration::from_secs(30),
+        }
+    }
+
+    /// 7 blocks of activity: outgoing/incoming native transfers and a token transfer each way, read with a portal
+    /// that returns only 1 block per `/stream` call, across several budgeted syncs, and a restart in between.
+    #[tokio::test]
+    async fn incoming_outgoing_and_token_transfers_are_read_completely_without_duplicates() {
+        let blocks = vec![
+            Block { number: 1, txs: vec![native_tx(1, 1, 0, true, 10)], logs: vec![] },
+            Block { number: 2, txs: vec![native_tx(2, 2, 0, false, 20)], logs: vec![] },
+            Block {
+                number: 3,
+                txs: vec![native_tx(3, 3, 0, true, 0)],
+                logs: vec![token_log(0, true, 500)],
+            },
+            Block {
+                number: 4,
+                txs: vec![native_tx(4, 4, 0, false, 0)],
+                logs: vec![token_log(0, false, 700)],
+            },
+            Block { number: 5, txs: vec![native_tx(5, 5, 0, true, 30)], logs: vec![] },
+            Block { number: 6, txs: vec![native_tx(6, 6, 0, false, 40)], logs: vec![] },
+            Block { number: 7, txs: vec![native_tx(7, 7, 0, true, 50)], logs: vec![] },
+        ];
+        let chain = Arc::new(Mutex::new(Chain {
+            blocks,
+            head: 7,
+            chunk: 1,
+            ..Default::default()
+        }));
+        let url = serve(chain.clone()).await;
+        let source = SqdSource::new(&url).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h.db");
+        let mut calls = 0;
+        loop {
+            // A fresh cache handle each time: positions must survive a restart.
+            let mut cache = HistoryCache::open(&path).unwrap();
+            let report = source.sync(&mut cache, "e|me", ME, small()).await;
+            assert_eq!(report.coverage_note, Some(MISSING_INTERNAL_TRANSFERS));
+            calls += 1;
+            assert!(calls < 40, "did not finish");
+            match report.state {
+                SyncState::Complete => break,
+                SyncState::Incomplete => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(chain.lock().unwrap().stream_calls > 1, "the chunking actually forced more than one call");
+        let cache = HistoryCache::open(&path).unwrap();
+        let rows = cache.records("e|me", 10_000).unwrap();
+        assert_eq!(rows.iter().filter(|r| r.kind == Kind::Native).count(), 7);
+        assert_eq!(rows.iter().filter(|r| r.kind == Kind::Token).count(), 2);
+        assert!(rows.iter().any(|r| r.from == ME && r.to == OTHER && r.kind == Kind::Native));
+        assert!(rows.iter().any(|r| r.from == OTHER && r.to == ME && r.kind == Kind::Native));
+        assert!(rows.iter().any(|r| r.kind == Kind::Token && r.from == ME && r.value == "500"));
+        assert!(rows.iter().any(|r| r.kind == Kind::Token && r.from == OTHER && r.value == "700"));
+
+        // A later block is picked up by a plain refresh, still without duplicates, after a simulated restart.
+        chain.lock().unwrap().blocks.push(Block {
+            number: 8,
+            txs: vec![native_tx(8, 8, 0, false, 99)],
+            logs: vec![],
+        });
+        chain.lock().unwrap().head = 8;
+        let mut cache = HistoryCache::open(&path).unwrap();
+        let report = source.sync(&mut cache, "e|me", ME, Budget::default()).await;
+        assert_eq!((report.state, report.added), (SyncState::Complete, 1));
+        assert_eq!(report.coverage_note, Some(MISSING_INTERNAL_TRANSFERS));
+        let cache = HistoryCache::open(&path).unwrap();
+        assert_eq!(cache.records("e|me", 10_000).unwrap().len(), 10, "7 native + 2 token + the new one, once each");
+    }
+
+    #[tokio::test]
+    async fn the_coverage_note_survives_an_unreachable_service() {
+        let source = SqdSource::new("http://127.0.0.1:1").unwrap();
+        let mut cache = HistoryCache::open_in_memory().unwrap();
+        let report = source.sync(&mut cache, "e|me", ME, Budget::default()).await;
+        assert!(matches!(report.state, SyncState::Failed { .. }));
+        assert_eq!(
+            report.coverage_note,
+            Some(MISSING_INTERNAL_TRANSFERS),
+            "a structural gap of the source is not hidden by an unrelated transient failure"
+        );
     }
 
     #[test]
