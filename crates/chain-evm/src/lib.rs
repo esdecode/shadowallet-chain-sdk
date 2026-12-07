@@ -78,7 +78,16 @@ pub struct EvmChain {
     pub eip1559: bool,
     pub fee_model: FeeModel,
     pub confirmations: u64,
+    /// Safety cap on `max_priority_fee_per_gas` for EIP-1559/OpStack/ArbitrumNitro chains (ignored for
+    /// `FeeModel::Legacy`, which is bounded by `fee::MAX_LEGACY_GAS_PRICE` instead). Each chain sets its own
+    /// because validator-enforced minimum tips differ widely: Ethereum L1/L2s run near-zero most of the time, but
+    /// Polygon PoS has required a network-wide minimum tip around 25-30 gwei since 2022 (even unloaded), so a single
+    /// global cap sized for Ethereum silently rejects every Polygon transaction.
+    pub max_priority_fee_per_gas: u128,
 }
+
+/// Default priority-fee cap for chains whose validators do not enforce a high minimum tip.
+const DEFAULT_MAX_PRIORITY_FEE_PER_GAS: u128 = 10_000_000_000; // 10 gwei
 
 pub const ETHEREUM: EvmChain = EvmChain {
     name: "ethereum",
@@ -88,6 +97,7 @@ pub const ETHEREUM: EvmChain = EvmChain {
     eip1559: true,
     fee_model: FeeModel::Eip1559,
     confirmations: 12,
+    max_priority_fee_per_gas: DEFAULT_MAX_PRIORITY_FEE_PER_GAS,
 };
 pub const SEPOLIA: EvmChain = EvmChain {
     name: "sepolia",
@@ -97,7 +107,12 @@ pub const SEPOLIA: EvmChain = EvmChain {
     eip1559: true,
     fee_model: FeeModel::Eip1559,
     confirmations: 6,
+    max_priority_fee_per_gas: DEFAULT_MAX_PRIORITY_FEE_PER_GAS,
 };
+/// Polygon PoS validators have enforced a network-wide minimum priority fee around 25-30 gwei since 2022 (not a
+/// congestion spike); confirmed live on Amoy via `eth_feeHistory` at 28-30 gwei across 10 straight blocks on
+/// 2026-12-06. 50 gwei leaves headroom above that floor while still rejecting a genuinely abusive quote.
+const POLYGON_MAX_PRIORITY_FEE_PER_GAS: u128 = 50_000_000_000; // 50 gwei
 pub const POLYGON: EvmChain = EvmChain {
     name: "polygon",
     chain_id: 137,
@@ -106,6 +121,7 @@ pub const POLYGON: EvmChain = EvmChain {
     eip1559: true,
     fee_model: FeeModel::Eip1559,
     confirmations: 64,
+    max_priority_fee_per_gas: POLYGON_MAX_PRIORITY_FEE_PER_GAS,
 };
 pub const BSC: EvmChain = EvmChain {
     name: "bsc",
@@ -115,6 +131,7 @@ pub const BSC: EvmChain = EvmChain {
     eip1559: false,
     fee_model: FeeModel::Legacy,
     confirmations: 15,
+    max_priority_fee_per_gas: DEFAULT_MAX_PRIORITY_FEE_PER_GAS,
 };
 pub const ARBITRUM: EvmChain = EvmChain {
     name: "arbitrum",
@@ -124,6 +141,7 @@ pub const ARBITRUM: EvmChain = EvmChain {
     eip1559: true,
     fee_model: FeeModel::ArbitrumNitro,
     confirmations: 1,
+    max_priority_fee_per_gas: DEFAULT_MAX_PRIORITY_FEE_PER_GAS,
 };
 pub const OPTIMISM: EvmChain = EvmChain {
     name: "optimism",
@@ -133,6 +151,7 @@ pub const OPTIMISM: EvmChain = EvmChain {
     eip1559: true,
     fee_model: FeeModel::OpStack,
     confirmations: 1,
+    max_priority_fee_per_gas: DEFAULT_MAX_PRIORITY_FEE_PER_GAS,
 };
 pub const BASE: EvmChain = EvmChain {
     name: "base",
@@ -142,6 +161,7 @@ pub const BASE: EvmChain = EvmChain {
     eip1559: true,
     fee_model: FeeModel::OpStack,
     confirmations: 1,
+    max_priority_fee_per_gas: DEFAULT_MAX_PRIORITY_FEE_PER_GAS,
 };
 /// Public test networks of the networks above. Their identity (chain id) is checked against the node like any other.
 pub const POLYGON_AMOY: EvmChain = EvmChain {
@@ -152,6 +172,7 @@ pub const POLYGON_AMOY: EvmChain = EvmChain {
     eip1559: true,
     fee_model: FeeModel::Eip1559,
     confirmations: 12,
+    max_priority_fee_per_gas: POLYGON_MAX_PRIORITY_FEE_PER_GAS,
 };
 pub const BSC_TESTNET: EvmChain = EvmChain {
     name: "bsc-testnet",
@@ -161,6 +182,7 @@ pub const BSC_TESTNET: EvmChain = EvmChain {
     eip1559: false,
     fee_model: FeeModel::Legacy,
     confirmations: 15,
+    max_priority_fee_per_gas: DEFAULT_MAX_PRIORITY_FEE_PER_GAS,
 };
 pub const ARBITRUM_SEPOLIA: EvmChain = EvmChain {
     name: "arbitrum-sepolia",
@@ -170,6 +192,7 @@ pub const ARBITRUM_SEPOLIA: EvmChain = EvmChain {
     eip1559: true,
     fee_model: FeeModel::ArbitrumNitro,
     confirmations: 1,
+    max_priority_fee_per_gas: DEFAULT_MAX_PRIORITY_FEE_PER_GAS,
 };
 pub const BASE_SEPOLIA: EvmChain = EvmChain {
     name: "base-sepolia",
@@ -179,6 +202,7 @@ pub const BASE_SEPOLIA: EvmChain = EvmChain {
     eip1559: true,
     fee_model: FeeModel::OpStack,
     confirmations: 1,
+    max_priority_fee_per_gas: DEFAULT_MAX_PRIORITY_FEE_PER_GAS,
 };
 /// Avalanche C-Chain (EIP-1559 dynamic fees since the Apricot Phase 3 / Etna rules; chain id 43114).
 pub const AVALANCHE: EvmChain = EvmChain {
@@ -189,6 +213,7 @@ pub const AVALANCHE: EvmChain = EvmChain {
     eip1559: true,
     fee_model: FeeModel::Eip1559,
     confirmations: 1,
+    max_priority_fee_per_gas: DEFAULT_MAX_PRIORITY_FEE_PER_GAS,
 };
 /// Avalanche Fuji C-Chain test network (chain id 43113).
 pub const AVALANCHE_FUJI: EvmChain = EvmChain {
@@ -199,6 +224,7 @@ pub const AVALANCHE_FUJI: EvmChain = EvmChain {
     eip1559: true,
     fee_model: FeeModel::Eip1559,
     confirmations: 1,
+    max_priority_fee_per_gas: DEFAULT_MAX_PRIORITY_FEE_PER_GAS,
 };
 /// OP Sepolia test network (chain id 11155420; OP stack, L1 data fee from the GasPriceOracle predeploy).
 pub const OPTIMISM_SEPOLIA: EvmChain = EvmChain {
@@ -209,6 +235,7 @@ pub const OPTIMISM_SEPOLIA: EvmChain = EvmChain {
     eip1559: true,
     fee_model: FeeModel::OpStack,
     confirmations: 1,
+    max_priority_fee_per_gas: DEFAULT_MAX_PRIORITY_FEE_PER_GAS,
 };
 pub const ANVIL: EvmChain = EvmChain {
     name: "anvil",
@@ -218,6 +245,7 @@ pub const ANVIL: EvmChain = EvmChain {
     eip1559: true,
     fee_model: FeeModel::Eip1559,
     confirmations: 1,
+    max_priority_fee_per_gas: DEFAULT_MAX_PRIORITY_FEE_PER_GAS,
 };
 
 pub const PROFILES: &[EvmChain] = &[

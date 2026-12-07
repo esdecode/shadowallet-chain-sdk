@@ -8,7 +8,6 @@ use crate::U256;
 use crate::{EvmError, EvmProvider, EvmTxType, FeeModel};
 
 pub const MAX_FEE_PER_GAS: u128 = 500_000_000_000; // 500 gwei
-pub const MAX_PRIORITY_FEE_PER_GAS: u128 = 10_000_000_000; // 10 gwei
 pub const MAX_GAS_LIMIT: u64 = 1_000_000;
 pub const MAX_DEPLOY_GAS_LIMIT: u64 = 5_000_000;
 pub const MAX_LEGACY_GAS_PRICE: u128 = 500_000_000_000; // 500 gwei
@@ -114,7 +113,7 @@ pub async fn quote_fees(provider: &EvmProvider, gas_limit: u64) -> Result<FeeQuo
     }
     let base_fee = provider.latest_base_fee().await?;
     let (max_fee, priority) = provider.eip1559_fees().await?;
-    if priority > MAX_PRIORITY_FEE_PER_GAS || max_fee > MAX_FEE_PER_GAS {
+    if priority > provider.chain.max_priority_fee_per_gas || max_fee > MAX_FEE_PER_GAS {
         return Err(EvmError::FeeRejected);
     }
     // Never trust a provider estimate below the base fee.
